@@ -25,8 +25,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path,
                         default=REPO_ROOT / 'cfgs/PointGPT-L/finetune_scoredenoise.yaml')
-    parser.add_argument('--checkpoint', type=Path, default=Path(
-        '/home/sapi/zhy/pointgpt-claude/experiments/L_consistency_plus/ckpt-best.pth'))
+    parser.add_argument('--checkpoint', type=Path,
+                        default=REPO_ROOT / 'experiments/L_consistency_plus/ckpt-best.pth')
     parser.add_argument('--data-root', type=Path, default=REPO_ROOT / 'data/ScoreDenoise')
     parser.add_argument('--noisy-root', type=Path, default=None,
                         help='其下包含 PUNet_<点数>_poisson_<噪声值>，默认 data-root/examples/pointclouds/test')
