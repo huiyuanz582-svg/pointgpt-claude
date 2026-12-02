@@ -18,6 +18,8 @@ import open3d as o3d
 from sklearn.neighbors import NearestNeighbors
 import matplotlib.pyplot as plt
 import os
+import csv
+import math
 from extensions.chamfer_dist import ChamferDistanceL1,ChamferDistanceL2
 import pytorch3d
 import pytorch3d.loss
@@ -795,6 +797,21 @@ def test(base_model, test_dataloader, args, config, logger=None):
     npoints = config.npoints
     base_model.eval()  # set model to eval mode
 
+    # 仅测试时覆盖 P2M 面积阈值，None 沿用库默认值，0.0 原样传给 PyTorch3D。
+    p2m_min_triangle_area = getattr(config, 'test_p2m_min_triangle_area', None)
+    if p2m_min_triangle_area is not None:
+        p2m_min_triangle_area = float(p2m_min_triangle_area)
+        if not math.isfinite(p2m_min_triangle_area) or p2m_min_triangle_area < 0:
+            raise ValueError('test_p2m_min_triangle_area must be finite and nonnegative')
+    print_log(f'[Test] P2M min_triangle_area={p2m_min_triangle_area}'
+              ' (None = PyTorch3D default)', logger=logger)
+    metrics_csv = getattr(config, 'test_metrics_csv', None)
+    if metrics_csv:
+        os.makedirs(os.path.dirname(os.path.abspath(metrics_csv)), exist_ok=True)
+        with open(metrics_csv, 'x', newline='') as stream:
+            csv.writer(stream).writerow(
+                ['cloud', 'cd_x1e4', 'p2m_x1e4', 'p2m_min_triangle_area'])
+
     # 换数据集时（如 PCNet）重定向 P2M mesh 根目录：TEST_MESH_ROOT 设了就覆盖 p2m_loss._MESH_ROOT
     # （compute_p2m 用 <_MESH_ROOT>/test/<name>.off）。缺省用 PUNet 默认（或 PUNET_MESH_ROOT 环境变量）。
     _test_mesh_root = getattr(config.dataset.test._base_, 'TEST_MESH_ROOT', None)
@@ -925,7 +942,9 @@ def test(base_model, test_dataloader, args, config, logger=None):
                 denoised_10k = denoised_filtered.unsqueeze(0).to(denoised_10k.device)
                 denoised_world = denoised_10k * scale_gpu + center_gpu
                 clean_world = pcl_clean * scale_gpu + center_gpu
-                p2m_loss = compute_p2m(denoised_world[0], name[0], 'test') * 1e4
+                p2m_loss = compute_p2m(
+                    denoised_world[0], name[0], 'test',
+                    min_triangle_area=p2m_min_triangle_area) * 1e4
 
                 _, center1, scale1 = normalize_unit_sphere(clean_world)
                 pcl_clean_10k_norm = (clean_world - center1) / scale1
@@ -946,6 +965,10 @@ def test(base_model, test_dataloader, args, config, logger=None):
             denoised_10k = best_denoised
             batch_cd = float(best_cd)
             p2m_loss = best_p2m
+            if metrics_csv:
+                with open(metrics_csv, 'a', newline='') as stream:
+                    csv.writer(stream).writerow(
+                        [name[0], batch_cd, p2m_loss, p2m_min_triangle_area])
            
 # 可视化去噪效果--------------------------------------------------------------------------------------------
         # 噪声点------------------------------------------------------------

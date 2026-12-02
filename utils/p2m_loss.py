@@ -1,5 +1,6 @@
 import torch
 import os
+import math
 import pytorch3d
 from pytorch3d.loss import point_mesh_face_distance
 from pytorch3d.structures import Meshes, Pointclouds
@@ -23,14 +24,15 @@ def normalize_sphere(pc, radius=1.0):
 
 def normalize_pcl(pc, center, scale):
     return (pc - center) / scale
-def point_mesh_bidir_distance_single_unit_sphere(pcl, verts, faces):
+def point_mesh_bidir_distance_single_unit_sphere(pcl, verts, faces, min_triangle_area=None):
     """
     Args:
         pcl:    (N, 3).
         verts:  (M, 3).
         faces:  LongTensor, (T, 3).
+        min_triangle_area: 归一化 mesh 的三角形面积阈值，None 沿用 PyTorch3D 默认值。
     Returns:
-        Squared pointwise distances, (N, ).
+        双向平方距离的均值之和，标量。
     """
     assert pcl.dim() == 2 and verts.dim() == 2 and faces.dim() == 2, 'Batch is not supported.'
     
@@ -46,12 +48,18 @@ def point_mesh_bidir_distance_single_unit_sphere(pcl, verts, faces):
     # Convert them to pytorch3d structures
     pcls = pytorch3d.structures.Pointclouds([pcl])
     meshes = pytorch3d.structures.Meshes([verts], [faces])
-    return pytorch3d.loss.point_mesh_face_distance(meshes, pcls)
+    metric_kwargs = {}
+    if min_triangle_area is not None:
+        min_triangle_area = float(min_triangle_area)
+        if not math.isfinite(min_triangle_area) or min_triangle_area < 0:
+            raise ValueError('min_triangle_area must be finite and nonnegative')
+        metric_kwargs['min_triangle_area'] = min_triangle_area
+    return point_mesh_face_distance(meshes, pcls, **metric_kwargs)
 
 _MESH_ROOT = os.environ.get(
     'PUNET_MESH_ROOT', 'data/ScoreDenoise/PUNet/meshes')
 
-def compute_p2m(pred_points, name, type):
+def compute_p2m(pred_points, name, type, min_triangle_area=None):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     split = 'train' if type == 'train' else 'test'
     off_path = os.path.join(_MESH_ROOT, split, name + ".off")
@@ -62,7 +70,8 @@ def compute_p2m(pred_points, name, type):
     loss = point_mesh_bidir_distance_single_unit_sphere(
         pred_points,
         verts,
-        faces
+        faces,
+        min_triangle_area=min_triangle_area
     )
 
     return loss
