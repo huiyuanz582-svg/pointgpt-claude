@@ -96,39 +96,43 @@ def load_points(path, device):
     return torch.from_numpy(points[:, :3].copy()).to(device)
 
 
-def evaluate_case(case, cd_metric, device):
+def compute_metrics(pred, clean, mesh_path, cd_metric, device):
     import numpy as np
     import torch
     import trimesh
     from utils.p2m_loss import normalize_sphere, point_mesh_bidir_distance_single_unit_sphere
 
+    _, center, scale = normalize_sphere(clean.unsqueeze(0))
+    if not torch.isfinite(scale).all() or (scale <= 0).any():
+        raise ValueError(f'Degenerate clean cloud paired with {mesh_path}')
+    cd = cd_metric((pred.unsqueeze(0) - center) / scale,
+                   (clean.unsqueeze(0) - center) / scale).item() * 1e4
+    mesh = trimesh.load(str(mesh_path))
+    if not isinstance(mesh, trimesh.Trimesh) or not len(mesh.faces):
+        raise ValueError(f'Invalid triangle mesh: {mesh_path}')
+    verts = torch.from_numpy(mesh.vertices.astype(np.float32)).to(device)
+    faces = torch.from_numpy(mesh.faces.astype(np.int64)).to(device)
+    p2m_values = [
+        point_mesh_bidir_distance_single_unit_sphere(
+            pred, verts, faces, min_triangle_area=area).item() * 1e4
+        for area in (0.0, 0.005)
+    ]
+    values = [cd, *p2m_values]
+    if not all(math.isfinite(value) and value >= 0 for value in values):
+        raise RuntimeError(f'Invalid metrics for {mesh_path}: {values}')
+    return dict(zip(METRICS, values))
+
+
+def evaluate_case(case, cd_metric, device):
     for name in case['names']:
         pred = load_points(case['pred_dir'] / f'{name}.xyz', device)
         clean = load_points(case['clean_dir'] / f'{name}.xyz', device)
         if len(clean) != case['resolution']:
             raise ValueError(f'{case["clean_dir"] / name}: unexpected clean point count {len(clean)}')
-        _, center, scale = normalize_sphere(clean.unsqueeze(0))
-        if not torch.isfinite(scale).all() or (scale <= 0).any():
-            raise ValueError(f'Degenerate clean cloud: {name}')
-        cd = cd_metric((pred.unsqueeze(0) - center) / scale,
-                       (clean.unsqueeze(0) - center) / scale).item() * 1e4
         mesh_path = case['mesh_dir'] / f'{name}.off'
-        mesh = trimesh.load(str(mesh_path))
-        if not isinstance(mesh, trimesh.Trimesh) or not len(mesh.faces):
-            raise ValueError(f'Invalid triangle mesh: {mesh_path}')
-        verts = torch.from_numpy(mesh.vertices.astype(np.float32)).to(device)
-        faces = torch.from_numpy(mesh.faces.astype(np.int64)).to(device)
-        p2m_values = [
-            point_mesh_bidir_distance_single_unit_sphere(
-                pred, verts, faces, min_triangle_area=area).item() * 1e4
-            for area in (0.0, 0.005)
-        ]
-        values = [cd, *p2m_values]
-        if not all(math.isfinite(value) and value >= 0 for value in values):
-            raise RuntimeError(f'Invalid metrics for {case["pred_dir"] / name}: {values}')
         row = {key: case[key] for key in CONDITION_FIELDS}
         row.update(cloud=name, pred_points=len(pred), clean_points=len(clean))
-        row.update(zip(METRICS, values))
+        row.update(compute_metrics(pred, clean, mesh_path, cd_metric, device))
         yield row
 
 
