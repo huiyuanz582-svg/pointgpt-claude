@@ -75,6 +75,13 @@ Full grid, two models x three methods, per-row mesh and zoom box:
 To keep colors comparable across SEPARATE runs, reuse the vmin/vmax that the
 script prints via --vmin/--vmax.
 
+For meshes with different coordinate scales, add --p2f-normalize mesh-radius.
+Each row's distances are divided by its clean mesh's bounding-sphere radius
+(centered at the bounding-box midpoint), then all rows still share one color
+scale. This changes coloring only, not point coordinates or camera placement.
+--eps, --vmin and --vmax then use normalized distance units; reuse the same
+normalization mode when comparing separate runs. Default: original units.
+
 Optional display-only statistical outlier removal (SOR):
   --viz-sor --viz-sor-neighbors 20 --viz-sor-std-ratio 2.0
 Filters complete clouds before coloring and rendering both views. Input files
@@ -232,16 +239,34 @@ def filter_display_outliers(data, neighbors, std_ratio, label):
     return filtered
 
 
-def p2f_distance(pts, mesh_path):
+def mesh_radius(vertices):
+    """Match the bbox-centered unit-sphere scale used by utils/p2m_loss.py."""
+    vertices = np.asarray(vertices, dtype=np.float64)
+    if (vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) == 0
+            or not np.isfinite(vertices).all()):
+        raise SystemExit("P2F normalization needs a nonempty mesh with finite XYZ vertices")
+    center = (vertices.min(axis=0) + vertices.max(axis=0)) / 2.0
+    radius = float(np.linalg.norm(vertices - center, axis=1).max())
+    if not np.isfinite(radius) or radius <= 0:
+        raise SystemExit("P2F normalization needs a finite, positive mesh radius")
+    return radius
+
+
+def p2f_distance(pts, mesh_path, normalize="none"):
     """Unsigned per-point distance to a clean mesh."""
     try:
         import point_cloud_utils as pcu
     except ImportError:
         raise SystemExit("--mesh needs point_cloud_utils: pip install point-cloud-utils")
     v, f = pcu.load_mesh_vf(mesh_path)
+    radius = mesh_radius(v) if normalize == "mesh-radius" else None
     sdf, _, _ = pcu.signed_distance_to_mesh(
         np.ascontiguousarray(pts, dtype=np.float64), v.astype(np.float64), f)
-    return np.abs(sdf)
+    distances = np.abs(sdf)
+    if radius is not None:
+        print(f"P2F normalization: {mesh_path}: mesh radius={radius:.9g}")
+        distances = distances / radius
+    return distances
 
 
 def pick_box(fig):
@@ -322,12 +347,19 @@ def build_parser():
     ap.add_argument("--mesh", action="append",
                     help="clean mesh (.off/.obj/.ply): color points by P2F distance; "
                          "repeatable, one per row")
+    ap.add_argument("--p2f-normalize", choices=("none", "mesh-radius"), default="none",
+                    help="divide color distances by each clean mesh's bbox-centered "
+                         "sphere radius, preserving a shared scale across methods/rows; "
+                         "requires --mesh; default none (original coordinate units)")
     ap.add_argument("--eps", type=float, default=0.0,
-                    help="P2F distances below this absolute value count as perfectly clean")
-    ap.add_argument("--vmin", type=float, help="fixed lower bound of the color scale")
+                    help="P2F distances below this value count as perfectly clean; "
+                         "uses normalized units when --p2f-normalize is enabled")
+    ap.add_argument("--vmin", type=float,
+                    help="fixed lower color bound, in the selected distance units")
     ap.add_argument("--vmax", type=float,
                     help="fixed upper bound of the color scale (default: 99th percentile "
-                         "over ALL inputs; the value used is printed for reuse)")
+                         "over ALL inputs, in the selected distance units; "
+                         "the value used is printed for reuse)")
     ap.add_argument("--gamma", type=float, default=1.0,
                     help="nonlinearity applied to the normalized distance (e.g. 0.7)")
     ap.add_argument("--colorbar", action="store_true",
@@ -445,8 +477,11 @@ def resolve_colors(grid_clouds, grid_data, meshes, args):
         return colors
 
     if meshes[0]:
-        scalars = {(r, c): p2f_distance(grid_clouds[r][c], meshes[r])
+        scalars = {(r, c): p2f_distance(grid_clouds[r][c], meshes[r], args.p2f_normalize)
                    for r, c in cloud_cells}
+        if args.p2f_normalize != "none":
+            print("color units: distance / mesh radius; reuse --p2f-normalize "
+                  "mesh-radius with the printed --vmin/--vmax for other runs")
         if args.eps > 0:
             scalars = {rc: np.where(s < args.eps, 0.0, s) for rc, s in scalars.items()}
         default_cmap = CLEAN_NOISY
@@ -493,6 +528,8 @@ def main():
         raise SystemExit("--overlay works with a single input cloud only")
 
     meshes = per_row(args.mesh, n_rows, "mesh")
+    if args.p2f_normalize != "none" and not any(meshes):
+        raise SystemExit("--p2f-normalize mesh-radius requires --mesh")
     if any(meshes) and not all(meshes):
         raise SystemExit("--mesh must be given for every row (or once for all rows)")
     insets = [[parse_floats(t, 4, "inset") for t in spec.split(":")]
