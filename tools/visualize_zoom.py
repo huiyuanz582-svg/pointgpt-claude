@@ -311,6 +311,30 @@ def cell_rect_to_fig(cell, fx, fy, fw, fh):
     return cx + fx * cw, cy + (1.0 - fy - fh) * ch, fw * cw, fh * ch
 
 
+def set_camera_view(ax, elev, azim, roll):
+    """Set a fresh axes' camera, including roll on Matplotlib before 3.6.
+
+    Older versions have no view_init(roll=...). Rotate their projected X/Y
+    coordinates instead, keeping depth and perspective W unchanged. Both the
+    main scatter and the inset use get_proj(), so they stay aligned without
+    changing input points, colors, or the --center/--index selection.
+    """
+    try:
+        ax.view_init(elev=elev, azim=azim, roll=roll)
+        return False
+    except TypeError:
+        ax.view_init(elev=elev, azim=azim)
+    if not roll:
+        return False
+    angle = np.deg2rad(roll)
+    cosine, sine = np.cos(angle), np.sin(angle)
+    rotation = np.eye(4)
+    rotation[:2, :2] = [[cosine, -sine], [sine, cosine]]
+    unrolled_projection = ax.get_proj
+    ax.get_proj = lambda: rotation @ unrolled_projection()
+    return True
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -375,8 +399,8 @@ def build_parser():
                          "spins the model about its natural vertical axis; "
                          "repeatable, one per row")
     ap.add_argument("--roll", type=float, action="append",
-                    help="camera roll in degrees, default 0 (needs matplotlib >= 3.6); "
-                         "repeatable, one per row")
+                    help="camera roll in degrees, default 0; repeatable, one per row; "
+                         "older matplotlib versions use a compatible projection rotation")
     ap.add_argument("--point-size", type=float, default=2.0, help="marker area in the main view")
     ap.add_argument("--max-zoom-scale", type=float, default=200.0,
                     help="cap on the marker-area magnification in the inset")
@@ -671,6 +695,7 @@ def main():
             ctr = (mins + maxs) / 2.0
             half = float((maxs - mins).max()) * 0.5 * 1.05 + 1e-12
         row_axes = []
+        roll_fallback_reported = False
         for c in range(n_cols):
             cell = (c / n_cols, (n_rows - 1 - r) * cell_h, 1.0 / n_cols, cell_h)
             if grid_clouds[r][c] is None:
@@ -681,13 +706,10 @@ def main():
                 continue
             ax = fig.add_axes(cell, projection="3d")
             ax.set_axis_off()
-            try:
-                ax.view_init(elev=elevs[r], azim=azims[r], roll=rolls[r])
-            except TypeError:
-                if rolls[r]:
-                    raise SystemExit("--roll needs matplotlib >= 3.6 "
-                                     "(pip install -U matplotlib)")
-                ax.view_init(elev=elevs[r], azim=azims[r])
+            legacy_roll = set_camera_view(ax, elevs[r], azims[r], rolls[r])
+            if legacy_roll and not roll_fallback_reported:
+                print(f"row {r + 1}: roll={rolls[r]:g} via legacy Matplotlib projection")
+                roll_fallback_reported = True
             for axis, setter in enumerate((ax.set_xlim, ax.set_ylim, ax.set_zlim)):
                 setter(ctr[axis] - half, ctr[axis] + half)
             ax.set_box_aspect((1, 1, 1))
