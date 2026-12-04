@@ -69,6 +69,20 @@ Full grid, two models x three methods, per-row mesh and zoom box:
 
 To keep colors comparable across SEPARATE runs, reuse the vmin/vmax that the
 script prints via --vmin/--vmax.
+
+Optional display-only statistical outlier removal (SOR):
+  --viz-sor --viz-sor-neighbors 20 --viz-sor-std-ratio 2.0
+Filters complete clouds before coloring and rendering both views. Input files
+and evaluation metrics are never rewritten. By default all point-cloud columns
+are filtered; use 1-based --viz-sor-columns 2,3,4 to select prediction columns
+while leaving Noisy/Clean references untouched. Image cells are skipped, and
+an overlay follows its base column's selection. --index still refers to the
+original first input cloud. Counts and parameters are printed for every cell.
+For paper comparisons, use the same settings for every prediction method and
+disclose display-only SOR in the caption. Dark error-colored surface points
+are not necessarily spatial outliers, so SOR may leave them visible.
+For before/after comparisons, reuse --vmin/--vmax. Automatic view bounds can
+also change when distant points are removed; check the zoom boxes again.
 """
 
 import argparse
@@ -160,6 +174,57 @@ def parse_floats(text, n, name):
     if len(vals) != n:
         raise SystemExit(f"--{name} expects {n} comma-separated numbers, got {text!r}")
     return vals
+
+
+def viz_sor_columns(args, n_cols):
+    """Validate display SOR options and return zero-based selected columns."""
+    if not args.viz_sor:
+        if args.viz_sor_columns is not None:
+            raise SystemExit("--viz-sor-columns requires --viz-sor")
+        return set()
+    if args.viz_sor_neighbors < 2:
+        raise SystemExit("--viz-sor-neighbors must be at least 2")
+    if not np.isfinite(args.viz_sor_std_ratio) or args.viz_sor_std_ratio <= 0:
+        raise SystemExit("--viz-sor-std-ratio must be finite and positive")
+    if args.viz_sor_columns is None:
+        return set(range(n_cols))
+    try:
+        columns = {int(c.strip()) - 1 for c in args.viz_sor_columns.split(",")}
+    except ValueError:
+        raise SystemExit("--viz-sor-columns expects 1-based column numbers, e.g. 2,3,4")
+    if not columns or min(columns) < 0 or max(columns) >= n_cols:
+        raise SystemExit(f"--viz-sor-columns must be between 1 and {n_cols}")
+    return columns
+
+
+def filter_display_outliers(data, neighbors, std_ratio, label):
+    """Filter an in-memory copy, retaining extra columns and point order."""
+    n = len(data)
+    if n == 0 or not np.isfinite(data[:, :3]).all():
+        raise SystemExit(f"{label}: display SOR needs nonempty, finite XYZ coordinates")
+    # Open3D's neighborhood includes the query point. Tiny clouds (or a
+    # completely coincident cloud) do not support a useful density estimate.
+    if n <= neighbors or np.all(data[:, :3] == data[0, :3]):
+        print(f"display SOR: {label}: skipped (too few or coincident points); "
+              f"kept {n}/{n}, removed 0; neighbors={neighbors}, std_ratio={std_ratio:g}")
+        return data.copy()
+    try:
+        import open3d as o3d
+    except ImportError:
+        raise SystemExit("--viz-sor needs open3d: pip install open3d")
+    cloud = o3d.geometry.PointCloud()
+    cloud.points = o3d.utility.Vector3dVector(np.ascontiguousarray(data[:, :3]))
+    _, indices = cloud.remove_statistical_outlier(
+        nb_neighbors=neighbors, std_ratio=std_ratio)
+    if not len(indices):
+        raise SystemExit(f"{label}: display SOR removed every point; "
+                         "increase --viz-sor-std-ratio or disable --viz-sor")
+    filtered = data[np.sort(np.asarray(indices, dtype=np.int64))]
+    removed = n - len(filtered)
+    print(f"display SOR: {label}: kept {len(filtered)}/{n}, "
+          f"removed {removed} ({100.0 * removed / n:.3f}%); "
+          f"neighbors={neighbors}, std_ratio={std_ratio:g}")
+    return filtered
 
 
 def p2f_distance(pts, mesh_path):
@@ -284,6 +349,17 @@ def build_parser():
                     help="marker edge color; 'auto' darkens each point's own color, '' disables")
     ap.add_argument("--color-col", type=int,
                     help="0-based column of the input used as a scalar for coloring")
+    ap.add_argument("--viz-sor", action="store_true",
+                    help="display-only statistical outlier removal; default off; "
+                         "never rewrites source clouds or evaluation results")
+    ap.add_argument("--viz-sor-columns",
+                    help="1-based columns to filter, e.g. 2,3,4; default all "
+                         "point-cloud columns; requires --viz-sor")
+    ap.add_argument("--viz-sor-neighbors", type=int, default=20,
+                    help="SOR neighborhood size (default 20)")
+    ap.add_argument("--viz-sor-std-ratio", type=float, default=2.0,
+                    help="SOR standard-deviation multiplier (default 2.0); "
+                         "larger values retain more points")
     ap.add_argument("--cmap", help="matplotlib colormap overriding the default "
                                    "(clean-noisy for --mesh, coolwarm for --color-col)")
     ap.add_argument("--tint",
@@ -405,6 +481,7 @@ def main():
     grid_files, output = split_rows(args.paths)
     n_rows, n_cols = len(grid_files), len(grid_files[0])
     n_total = n_rows * n_cols
+    sor_columns = viz_sor_columns(args, n_cols)
     if n_total > 1 and args.pick:
         raise SystemExit("--pick works with a single input cloud only")
     if n_total > 1 and args.overlay:
@@ -476,6 +553,31 @@ def main():
             raise SystemExit("image inputs support --box and --mark only "
                              "(no --center/--index/--pick)")
 
+    # Resolve --index before removing points, so its original meaning survives.
+    sor_index_centers = None
+    if args.viz_sor and args.index is not None and not args.box and not args.center:
+        sor_index_centers = []
+        for r, index in enumerate(centers):
+            pts = grid_clouds[r][0]
+            if not -len(pts) <= index < len(pts):
+                raise SystemExit(f"row {r + 1}: --index {index} is outside the original cloud")
+            sor_index_centers.append(pts[index].copy())
+
+    if args.viz_sor:
+        print("display-only SOR enabled; source XYZ and evaluation metrics are unchanged")
+        for r, row in enumerate(grid_files):
+            for c, path in enumerate(row):
+                label = f"row {r + 1}, column {c + 1}, {path}"
+                if grid_clouds[r][c] is None:
+                    print(f"display SOR: {label}: skipped (image input)")
+                elif c not in sor_columns:
+                    print(f"display SOR: {label}: unfiltered ({len(grid_data[r][c])} points)")
+                else:
+                    data = filter_display_outliers(
+                        grid_data[r][c], args.viz_sor_neighbors, args.viz_sor_std_ratio, label)
+                    grid_data[r][c] = data
+                    grid_clouds[r][c] = data[:, :3]
+
     grid_colors = resolve_colors(grid_clouds, grid_data, meshes, args)
     grid_sizes = [[np.full(len(pts), args.point_size) if pts is not None else None
                    for pts in row] for row in grid_clouds]
@@ -484,6 +586,10 @@ def main():
         if grid_clouds[0][0] is None:
             raise SystemExit("--overlay needs a point cloud input, not an image")
         over = load_points(args.overlay)[:, :3]
+        if 0 in sor_columns:
+            over = filter_display_outliers(
+                over, args.viz_sor_neighbors, args.viz_sor_std_ratio,
+                f"overlay {args.overlay}")
         grid_clouds[0][0] = np.vstack([grid_clouds[0][0], over])
         grid_colors[0][0] = np.vstack([
             grid_colors[0][0], np.tile(to_rgba(args.overlay_color), (len(over), 1))])
@@ -561,8 +667,11 @@ def main():
         if have_region and not args.box and not args.pick:
             # --center is given in original coords; --index picks an already
             # rotated point, so only the former needs the display rotation.
-            center3d = (to_z_up(centers[r][None, :], ups[r])[0] if args.center
-                        else grid_clouds[r][0][centers[r]])
+            if sor_index_centers is not None:
+                center3d = to_z_up(sor_index_centers[r][None, :], ups[r])[0]
+            else:
+                center3d = (to_z_up(centers[r][None, :], ups[r])[0] if args.center
+                            else grid_clouds[r][0][centers[r]])
         for c in range(n_cols):
             cell, ax, edges = axes[r][c]
 
