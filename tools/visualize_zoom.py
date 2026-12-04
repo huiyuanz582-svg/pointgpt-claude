@@ -32,7 +32,12 @@ another tool: they are placed in their cells unchanged, and --mark / --box /
 image, the inset is an enlarged pixel crop; --center/--index/--pick and the
 coloring options do not apply.
 
-Region selection (choose one style for all rows):
+Main views only (no zoom boxes or insets): omit --box, --center, --index,
+--pick and --mark, e.g.
+  python tools/visualize_zoom.py noisy.xyz ours.xyz clean.xyz main_only.png \
+      --mesh clean_mesh.off --colorbar --titles "Noisy,Ours,Clean"
+
+Optional region selection (choose one style for all rows):
   --box FX,FY,FW,FH  rectangle as fractions of one column cell, origin at the
                      TOP-LEFT (like an image viewer), e.g. 0.10,0.30,0.25,0.25
   --center X,Y,Z --radius R
@@ -527,9 +532,6 @@ def main():
                        for t in per_row(args.center, n_rows, "center")]
         else:
             centers = per_row(args.index, n_rows, "index")  # resolved to 3D below
-    elif not args.pick and not marks:
-        raise SystemExit("select a region with --box, --center/--radius, --index or "
-                         "--pick, and/or draw highlight boxes with --mark")
 
     grid_data, grid_clouds = [], []
     for row in grid_files:
