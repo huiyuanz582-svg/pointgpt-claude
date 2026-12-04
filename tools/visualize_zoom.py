@@ -36,6 +36,10 @@ Main views only (no zoom boxes or insets): omit --box, --center, --index,
 --pick and --mark, e.g.
   python tools/visualize_zoom.py noisy.xyz ours.xyz clean.xyz main_only.png \
       --mesh clean_mesh.off --colorbar --titles "Noisy,Ours,Clean"
+Add --view-scale 1.5 to enlarge the whole model within each cell and reduce
+whitespace, without adding an inset. Default 1 preserves the original framing.
+Give one scale for all rows or one per row; all methods in a row share it.
+Large values may clip the model at the cell edges; reduce the value if needed.
 
 Optional region selection (choose one style for all rows):
   --box FX,FY,FW,FH  rectangle as fractions of one column cell, origin at the
@@ -311,28 +315,30 @@ def cell_rect_to_fig(cell, fx, fy, fw, fh):
     return cx + fx * cw, cy + (1.0 - fy - fh) * ch, fw * cw, fh * ch
 
 
-def set_camera_view(ax, elev, azim, roll):
+def set_camera_view(ax, elev, azim, roll, view_scale=1.0):
     """Set a fresh axes' camera, including roll on Matplotlib before 3.6.
 
     Older versions have no view_init(roll=...). Rotate their projected X/Y
     coordinates instead, keeping depth and perspective W unchanged. Both the
     main scatter and the inset use get_proj(), so they stay aligned without
-    changing input points, colors, or the --center/--index selection.
+    changing input points, colors, or the --center/--index selection. An
+    optional X/Y projection scale enlarges the whole model within its cell.
     """
+    legacy_roll = False
     try:
         ax.view_init(elev=elev, azim=azim, roll=roll)
-        return False
     except TypeError:
         ax.view_init(elev=elev, azim=azim)
-    if not roll:
+        legacy_roll = bool(roll)
+    if not legacy_roll and view_scale == 1.0:
         return False
-    angle = np.deg2rad(roll)
+    angle = np.deg2rad(roll if legacy_roll else 0.0)
     cosine, sine = np.cos(angle), np.sin(angle)
     rotation = np.eye(4)
-    rotation[:2, :2] = [[cosine, -sine], [sine, cosine]]
+    rotation[:2, :2] = view_scale * np.array([[cosine, -sine], [sine, cosine]])
     unrolled_projection = ax.get_proj
     ax.get_proj = lambda: rotation @ unrolled_projection()
-    return True
+    return legacy_roll
 
 
 def build_parser():
@@ -401,6 +407,10 @@ def build_parser():
     ap.add_argument("--roll", type=float, action="append",
                     help="camera roll in degrees, default 0; repeatable, one per row; "
                          "older matplotlib versions use a compatible projection rotation")
+    ap.add_argument("--view-scale", type=float, action="append",
+                    help="whole-model magnification within each cell (default 1); "
+                         "try 1.5 to reduce whitespace; repeatable, one per row; "
+                         "large values may clip the model")
     ap.add_argument("--point-size", type=float, default=2.0, help="marker area in the main view")
     ap.add_argument("--max-zoom-scale", type=float, default=200.0,
                     help="cap on the marker-area magnification in the inset")
@@ -563,6 +573,9 @@ def main():
     azims = per_row(args.azim, n_rows, "azim", -60.0)
     ups = per_row(args.up, n_rows, "up", "z")
     rolls = per_row(args.roll, n_rows, "roll", 0.0)
+    view_scales = per_row(args.view_scale, n_rows, "view-scale", 1.0)
+    if any(not np.isfinite(s) or s <= 0 for s in view_scales):
+        raise SystemExit("--view-scale must be finite and positive")
 
     marks = []
     for text in args.mark or []:
@@ -706,7 +719,7 @@ def main():
                 continue
             ax = fig.add_axes(cell, projection="3d")
             ax.set_axis_off()
-            legacy_roll = set_camera_view(ax, elevs[r], azims[r], rolls[r])
+            legacy_roll = set_camera_view(ax, elevs[r], azims[r], rolls[r], view_scales[r])
             if legacy_roll and not roll_fallback_reported:
                 print(f"row {r + 1}: roll={rolls[r]:g} via legacy Matplotlib projection")
                 roll_fallback_reported = True
