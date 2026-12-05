@@ -1,5 +1,39 @@
 # 消融实验（对应论文 Method 章 M1–M4 + 框架级）
 
+## 八场景批量重评（2026-12，已有 checkpoint，无需重新训练）
+
+在 Docker 内激活 `pointgpt`，进入 `/workspace` 后运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/infer_ablation_punet.py \
+  --ablation-root experiments/ablation \
+  --full-checkpoint experiments/L_consistency_plus/ckpt-best.pth \
+  --data-root data \
+  --output-dir experiments/ablation_PUNet8_T10_noSOR
+```
+
+默认串行运行 scratch、FC head、decoder reinit、无展开训练、无 P2M 训练项、
+T=1 推理、无软融合及 full，共 8 个变体 × 8 个条件 × 20 云 = 1280 云。
+条件为 PUNet 高斯 10K/50K × 1%/2%/2.5%/3%。原始坐标回归 PointGPT 不在队列内。
+全部关闭 SOR 和其他后处理，不保存 XYZ；仅输出 `summary.csv`（64 行条件均值）、
+`per_cloud.csv`（1280 行）、`overall.csv`（8 行，八条件等权平均）及 `run_info.json`。
+三个指标为 CD、P2M(area=0)、P2M(area=0.005)，均为归一化后的平方双向距离和 ×1e4。
+
+除 T=1 推理外，其余均为 T=10、eta=.3、gamma=.95；T=1 按原 `abl_T1.yaml`
+保留 eta=1.0，故它是原有单步推理基线，不是只改变 T 的敏感性实验。
+无软融合只将跨 patch `fuse_tau_ratio` 置 0，不改组内融合；full/T1/无软融合共用
+主模型 checkpoint，其余依次读取 `abl_scratch`、`abl_fc_decoder`、`abl_decoder_reinit`、
+`abl_single_step`、`abl_no_p2m` 子目录中的 `ckpt-best.pth`。测试时严格加载全部权重，
+不会重新初始化 decoder 或 FC head；无 P2M 训练项的模型仍计算 P2M 评测指标。
+
+每个 checkpoint 优先读取同目录归档 `config.yaml`；没有归档时显式回退到本仓库
+对应消融配置，并在日志/JSON 记录来源。当前五个消融的归档配置缺失，参数键及形状
+已核对兼容，但无法仅凭权重确认历史训练日程。可追加 `--dry-run` 仅检查文件、配置
+和数据配对（不加载 checkpoint 张量，不运行 GPU、不创建输出）。`--variants full t1`
+可选子集，`--patch-batch 1` 可减小批量。输出目录必须不存在；失败记录保留，重跑用新目录。
+
+## 历史训练与三场景测试说明
+
 消融表共 8 行；评测统一用 PUNet 高斯 10k 的 1%/2%/3%（改 `cfgs/dataset_configs/ScoreDenoise.yaml`
 的 `TEST_NOISY_DIR` + `TEST_NOISE` 切噪声级）。全部实验与主实验同训练日程（120 epoch、同 lr、同选模型）。
 
