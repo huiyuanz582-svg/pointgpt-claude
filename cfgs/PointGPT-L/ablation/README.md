@@ -32,7 +32,37 @@ T=1 推理、无软融合及 full，共 8 个变体 × 8 个条件 × 20 云 = 1
 和数据配对（不加载 checkpoint 张量，不运行 GPU、不创建输出）。`--variants full t1`
 可选子集，`--patch-batch 1` 可减小批量。输出目录必须不存在；失败记录保留，重跑用新目录。
 
-## 历史训练与三场景测试说明
+## 两模型泛化消融（T=10，无 SOR，不保存 XYZ）
+
+仍在 Docker 内已激活的 `pointgpt` 环境、`/workspace` 下运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/infer_ablation_punet.py \
+  --suite generalization \
+  --ablation-root experiments/ablation \
+  --data-root data \
+  --output-dir experiments/ablation2_generalization_T10_noSOR
+```
+
+此模式默认且只支持 `fc_head`、`decoder_reinit`（可用 `--variants` 选择其中一个），
+不加载或重跑 full/原始 PointGPT。两个模型均 T=10、eta=.3、gamma=.95、seed_ratio=3、
+跨 patch fuse_tau_ratio=.5；关闭全部后处理，严格加载已有训练权重，不重新初始化 decoder。
+
+- PUNet：anisotropic Gaussian（cov）、Laplace（lap）、discrete、uniform_ball，
+  各 10K/50K × 1%/2%/2.5%/3%，32 条件 × 20 云 = 640 云。
+- PCNet：高斯 10K/50K × 1%/2%/3%，6 条件 × 10 云 = 60 云。
+- 每模型 38 条件、700 云；合计 76 条件、1400 云。
+
+使用用户既有 `data/other-noise`，cov/lap 优先读取各自子目录，兼容旧平铺
+`PUNet_*_cov`/`PUNet_*_lap`。不切换到其他生成版本的四噪声数据集。
+这38个输入目录已只读核对，与主模型 `L_consistency_plus_T10_40scenes_noSOR` 对应输入一致。
+
+输出仍为 `summary.csv`（76行）、`per_cloud.csv`（1400行）、`overall.csv`（2行）及
+`run_info.json`，只含 CD/双 P2M 指标与运行信息，无 XYZ。`summary.csv` 按数据集、
+噪声类型、分辨率和强度区分条件；`overall.csv` 是每模型38个条件的等权平均，
+不是各数据集/噪声类型等权平均。配置回退与输出目录保护同上；可追加 `--dry-run` 预检。
+
+## 历史训练与三场景测试说明（旧流程）
 
 消融表共 8 行；评测统一用 PUNet 高斯 10k 的 1%/2%/3%（改 `cfgs/dataset_configs/ScoreDenoise.yaml`
 的 `TEST_NOISY_DIR` + `TEST_NOISE` 切噪声级）。全部实验与主实验同训练日程（120 epoch、同 lr、同选模型）。

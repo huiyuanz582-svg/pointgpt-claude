@@ -1,8 +1,10 @@
-"""串行重评 PUNet 八场景消融：无 SOR/后处理，不保存 XYZ。
+"""串行重评消融：无 SOR/后处理，不保存 XYZ。
 
-默认评测 scratch、FC head、decoder reinit、single-step training、no P2M、
+默认 PUNet 高斯八场景，评测 scratch、FC head、decoder reinit、single-step training、no P2M、
 T=1 inference、equal fusion、full 共8行；不包含原始坐标回归 PointGPT。
 除 T=1 行遵循原消融配置的单步 eta=1 外，其余推理统一 T=10。
+--suite generalization 只评测 FC head 和 decoder reinit，T=10：
+PUNet 四种其他噪声32条件 + PCNet高斯6条件，每个模型700云。
 --dry-run 仅核验文件、配置和数据配对，不加载模型或写输出。
 """
 
@@ -37,22 +39,37 @@ VARIANTS = {
 ABLATION_FLAGS = ('causal_attn', 'decoder_random_init', 'fc_decoder',
                   'fusion_uniform', 'no_loss_weight')
 INFERENCE_FIELDS = ['steps', 'step_size', 'decay', 'fuse_tau_ratio', 'sor']
+GENERALIZATION_VARIANTS = ('fc_head', 'decoder_reinit')
+OTHER_NOISE_FOLDERS = {
+    'anisotropic_gaussian': ('cov', '_cov'),
+    'laplace': ('lap', '_lap'),
+    'discrete': ('discrete', ''),
+    'uniform_ball': ('uniform_ball', ''),
+}
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--suite', choices=('punet-gaussian', 'generalization'),
+                        default='punet-gaussian',
+                        help='generalization: PUNet四种其他噪声32条件 + PCNet高斯6条件')
     parser.add_argument('--ablation-root', type=Path, default=REPO_ROOT / 'experiments/ablation')
     parser.add_argument('--full-checkpoint', type=Path,
                         default=REPO_ROOT / 'experiments/L_consistency_plus/ckpt-best.pth')
     parser.add_argument('--data-root', type=Path, default=REPO_ROOT / 'data')
     parser.add_argument('--output-dir', type=Path, required=True,
                         help='必须是尚不存在的新目录；不会覆盖或续跑旧结果')
-    parser.add_argument('--variants', nargs='+', choices=VARIANTS, default=list(VARIANTS))
+    parser.add_argument('--variants', nargs='+', choices=VARIANTS,
+                        help='默认高斯评测全部8行；generalization默认且只支持fc_head/decoder_reinit')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--patch-batch', type=int, default=None)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
+    if args.variants is None:
+        args.variants = list(GENERALIZATION_VARIANTS if args.suite == 'generalization' else VARIANTS)
+    if args.suite == 'generalization' and not set(args.variants) <= set(GENERALIZATION_VARIANTS):
+        parser.error('generalization supports only fc_head and decoder_reinit (T=10)')
     if args.patch_batch is not None and args.patch_batch < 1:
         parser.error('--patch-batch must be positive')
     if len(set(args.variants)) != len(args.variants):
@@ -60,28 +77,51 @@ def parse_args(argv=None):
     return args
 
 
-def discover_cases(data_root):
-    reference = data_root / 'ScoreDenoise/PUNet'
+def discover_cases(data_root, suite='punet-gaussian'):
+    if suite == 'punet-gaussian':
+        conditions = [('PUNet', 'gaussian', n, noise)
+                      for n in (10000, 50000) for noise in (0.01, 0.02, 0.025, 0.03)]
+    elif suite == 'generalization':
+        conditions = [('PUNet', family, n, noise) for family in OTHER_NOISE_FOLDERS
+                      for n in (10000, 50000) for noise in (0.01, 0.02, 0.025, 0.03)]
+        conditions += [('PCNet', 'gaussian', n, noise)
+                       for n in (10000, 50000) for noise in (0.01, 0.02, 0.03)]
+    else:
+        raise ValueError(f'Unknown suite: {suite}')
     cases = []
-    for resolution in (10000, 50000):
+    for dataset, family, resolution, noise in conditions:
+        if dataset == 'PCNet':
+            reference = data_root / 'PCNet'
+            noisy_dir = reference / 'noisy' / f'PCNet_{resolution}_poisson_{noise}'
+            expected_clouds = 10
+        else:
+            reference = data_root / 'ScoreDenoise/PUNet'
+            expected_clouds = 20
+            tag = f'PUNet_{resolution}_poisson_{noise}'
+            if family == 'gaussian':
+                noisy_dir = data_root / 'ScoreDenoise/examples/pointclouds/test' / tag
+            else:
+                folder, suffix = OTHER_NOISE_FOLDERS[family]
+                noisy_dir = data_root / 'other-noise' / folder / f'{tag}{suffix}'
+                # Match the full model's 40-scene evaluator: use the user's
+                # other-noise data, including its legacy flat cov/lap layout.
+                if suffix and not noisy_dir.is_dir():
+                    noisy_dir = data_root / 'other-noise' / f'{tag}{suffix}'
         clean_dir = reference / 'pointclouds/test' / f'{resolution}_poisson'
         mesh_dir = reference / 'meshes/test'
         names = {p.stem for p in clean_dir.glob('*.xyz')}
-        if len(names) != 20:
-            raise ValueError(f'{clean_dir}: expected 20 clean clouds, got {len(names)}')
+        if len(names) != expected_clouds:
+            raise ValueError(f'{clean_dir}: expected {expected_clouds} clean clouds, got {len(names)}')
         missing_meshes = [s for s in sorted(names) if not (mesh_dir / f'{s}.off').is_file()]
         if missing_meshes:
             raise FileNotFoundError(f'{mesh_dir}: missing meshes {missing_meshes}')
-        for noise in (0.01, 0.02, 0.025, 0.03):
-            noisy_dir = (data_root / 'ScoreDenoise/examples/pointclouds/test' /
-                         f'PUNet_{resolution}_poisson_{noise}')
-            noisy_names = {p.stem for p in noisy_dir.glob('*.xyz')}
-            if noisy_names != names:
-                raise ValueError(f'{noisy_dir}: missing={sorted(names - noisy_names)}, '
-                                 f'extra={sorted(noisy_names - names)}')
-            cases.append(dict(dataset='PUNet', noise_family='gaussian',
-                              resolution=resolution, noise=noise, names=sorted(names),
-                              clean_dir=clean_dir, noisy_dir=noisy_dir, mesh_dir=mesh_dir))
+        noisy_names = {p.stem for p in noisy_dir.glob('*.xyz')}
+        if noisy_names != names:
+            raise ValueError(f'{noisy_dir}: missing={sorted(names - noisy_names)}, '
+                             f'extra={sorted(noisy_names - names)}')
+        cases.append(dict(dataset=dataset, noise_family=family,
+                          resolution=resolution, noise=noise, names=sorted(names),
+                          clean_dir=clean_dir, noisy_dir=noisy_dir, mesh_dir=mesh_dir))
     return cases
 
 
@@ -190,7 +230,7 @@ def main(argv=None):
     args = parse_args(argv)
     jobs = prepare_jobs(args)
     data_root = args.data_root.resolve()
-    cases = discover_cases(data_root)
+    cases = discover_cases(data_root, args.suite)
     output_dir = args.output_dir.resolve()
     for job in jobs:
         print(f'{job["variant"]}: {job["checkpoint"]}; {inference_columns(job)}; '
@@ -199,7 +239,7 @@ def main(argv=None):
             print('  NOTE: archived training config is absent; using the named repository '
                   'ablation config. Training provenance is not inferred from the filename.', flush=True)
     expected_clouds = len(jobs) * sum(len(case['names']) for case in cases)
-    print(f'Plan: {len(jobs)} variants x {len(cases)} conditions = '
+    print(f'Plan ({args.suite}): {len(jobs)} variants x {len(cases)} conditions = '
           f'{len(jobs) * len(cases)} conditions, {expected_clouds} clouds; '
           'SOR off; no postprocessing; no XYZ; CD/P2M(0)/P2M(0.005) x1e4', flush=True)
     if output_dir.exists():
@@ -220,7 +260,7 @@ def main(argv=None):
     torch.cuda.set_device(device)
     os.chdir(REPO_ROOT)
     torch.backends.cudnn.benchmark = True
-    info = dict(status='running', variants=jobs, data_root=str(data_root),
+    info = dict(status='running', suite=args.suite, variants=jobs, data_root=str(data_root),
                 seed=args.seed, device=str(device), gpu=torch.cuda.get_device_name(device),
                 torch=torch.__version__, cuda=torch.version.cuda, sor='off', postprocessing='none',
                 p2m_min_triangle_areas=[0.0, 0.005], metrics_scale=1e4, save_xyz=False,
@@ -272,7 +312,8 @@ def main(argv=None):
                             cf.flush()
                             rows.append(row)
                             info['completed_clouds'] += 1
-                            print(f'{job["variant"]} {case["resolution"]}/{case["noise"]} '
+                            print(f'{job["variant"]} {case["dataset"]}/{case["noise_family"]} '
+                                  f'{case["resolution"]}/{case["noise"]} '
                                   f'{row["cloud"]}: ' + ' '.join(f'{k}={row[k]:.6f}' for k in METRICS), flush=True)
                         if len(rows) != len(case['names']):
                             raise RuntimeError(f'Incomplete condition: {case["noisy_dir"]}')
