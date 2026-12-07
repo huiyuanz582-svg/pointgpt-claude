@@ -5,6 +5,7 @@ T=1 inference、equal fusion、full 共8行；不包含原始坐标回归 PointG
 除 T=1 行遵循原消融配置的单步 eta=1 外，其余推理统一 T=10。
 --suite generalization 只评测 FC head 和 decoder reinit，T=10：
 PUNet 四种其他噪声32条件 + PCNet高斯6条件，每个模型700云。
+追加 --exclude-punet-noise laplace 可跳过 Laplace，变为每模型30条件、540云。
 --dry-run 仅核验文件、配置和数据配对，不加载模型或写输出。
 """
 
@@ -53,6 +54,8 @@ def parse_args(argv=None):
     parser.add_argument('--suite', choices=('punet-gaussian', 'generalization'),
                         default='punet-gaussian',
                         help='generalization: PUNet四种其他噪声32条件 + PCNet高斯6条件')
+    parser.add_argument('--exclude-punet-noise', nargs='+', choices=OTHER_NOISE_FOLDERS,
+                        default=[], help='仅generalization：跳过指定PUNet噪声，例如laplace；不影响PCNet')
     parser.add_argument('--ablation-root', type=Path, default=REPO_ROOT / 'experiments/ablation')
     parser.add_argument('--full-checkpoint', type=Path,
                         default=REPO_ROOT / 'experiments/L_consistency_plus/ckpt-best.pth')
@@ -66,6 +69,8 @@ def parse_args(argv=None):
     parser.add_argument('--patch-batch', type=int, default=None)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
+    if args.exclude_punet_noise and args.suite != 'generalization':
+        parser.error('--exclude-punet-noise requires --suite generalization')
     if args.variants is None:
         args.variants = list(GENERALIZATION_VARIANTS if args.suite == 'generalization' else VARIANTS)
     if args.suite == 'generalization' and not set(args.variants) <= set(GENERALIZATION_VARIANTS):
@@ -77,12 +82,17 @@ def parse_args(argv=None):
     return args
 
 
-def discover_cases(data_root, suite='punet-gaussian'):
+def discover_cases(data_root, suite='punet-gaussian', exclude_punet_noise=()):
+    excluded = set(exclude_punet_noise)
+    if excluded - set(OTHER_NOISE_FOLDERS):
+        raise ValueError(f'Unknown PUNet noise families: {sorted(excluded - set(OTHER_NOISE_FOLDERS))}')
+    if excluded and suite != 'generalization':
+        raise ValueError('PUNet noise exclusions require generalization suite')
     if suite == 'punet-gaussian':
         conditions = [('PUNet', 'gaussian', n, noise)
                       for n in (10000, 50000) for noise in (0.01, 0.02, 0.025, 0.03)]
     elif suite == 'generalization':
-        conditions = [('PUNet', family, n, noise) for family in OTHER_NOISE_FOLDERS
+        conditions = [('PUNet', family, n, noise) for family in OTHER_NOISE_FOLDERS if family not in excluded
                       for n in (10000, 50000) for noise in (0.01, 0.02, 0.025, 0.03)]
         conditions += [('PCNet', 'gaussian', n, noise)
                        for n in (10000, 50000) for noise in (0.01, 0.02, 0.03)]
@@ -230,7 +240,7 @@ def main(argv=None):
     args = parse_args(argv)
     jobs = prepare_jobs(args)
     data_root = args.data_root.resolve()
-    cases = discover_cases(data_root, args.suite)
+    cases = discover_cases(data_root, args.suite, args.exclude_punet_noise)
     output_dir = args.output_dir.resolve()
     for job in jobs:
         print(f'{job["variant"]}: {job["checkpoint"]}; {inference_columns(job)}; '
@@ -239,6 +249,8 @@ def main(argv=None):
             print('  NOTE: archived training config is absent; using the named repository '
                   'ablation config. Training provenance is not inferred from the filename.', flush=True)
     expected_clouds = len(jobs) * sum(len(case['names']) for case in cases)
+    if args.exclude_punet_noise:
+        print(f'Excluded PUNet noise families: {", ".join(args.exclude_punet_noise)}', flush=True)
     print(f'Plan ({args.suite}): {len(jobs)} variants x {len(cases)} conditions = '
           f'{len(jobs) * len(cases)} conditions, {expected_clouds} clouds; '
           'SOR off; no postprocessing; no XYZ; CD/P2M(0)/P2M(0.005) x1e4', flush=True)
@@ -261,6 +273,7 @@ def main(argv=None):
     os.chdir(REPO_ROOT)
     torch.backends.cudnn.benchmark = True
     info = dict(status='running', suite=args.suite, variants=jobs, data_root=str(data_root),
+                excluded_punet_noise_families=sorted(set(args.exclude_punet_noise)),
                 seed=args.seed, device=str(device), gpu=torch.cuda.get_device_name(device),
                 torch=torch.__version__, cuda=torch.version.cuda, sor='off', postprocessing='none',
                 p2m_min_triangle_areas=[0.0, 0.005], metrics_scale=1e4, save_xyz=False,

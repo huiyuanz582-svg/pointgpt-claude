@@ -53,6 +53,12 @@ CUDA_VISIBLE_DEVICES=0 python tools/infer_ablation_punet.py \
 - PCNet：高斯 10K/50K × 1%/2%/3%，6 条件 × 10 云 = 60 云。
 - 每模型 38 条件、700 云；合计 76 条件、1400 云。
 
+本轮若不需要 Laplace，在上述命令追加 `--exclude-punet-noise laplace`，并使用新输出目录
+（例如 `experiments/ablation2_generalization_noLaplace_T10_noSOR`）。此时只测试 PUNet 的
+cov、discrete、uniform_ball（24条件480云）及 PCNet 高斯（6条件60云）：
+每模型30条件540云，两个模型共60条件1080云。排除的噪声在文件预检前就被跳过，
+不会读取 Laplace 输入；运行记录会保存排除列表。默认不加此参数仍保留完整四种噪声。
+
 使用用户既有 `data/other-noise`，cov/lap 优先读取各自子目录，兼容旧平铺
 `PUNet_*_cov`/`PUNet_*_lap`。不切换到其他生成版本的四噪声数据集。
 这38个输入目录已只读核对，与主模型 `L_consistency_plus_T10_40scenes_noSOR` 对应输入一致。
