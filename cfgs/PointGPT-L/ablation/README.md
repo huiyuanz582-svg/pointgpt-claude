@@ -32,6 +32,51 @@ T=1 推理、无软融合及 full，共 8 个变体 × 8 个条件 × 20 云 = 1
 和数据配对（不加载 checkpoint 张量，不运行 GPU、不创建输出）。`--variants full t1`
 可选子集，`--patch-batch 1` 可减小批量。输出目录必须不存在；失败记录保留，重跑用新目录。
 
+## PCNet 高斯 10K 两场景五项消融（已有 checkpoint，无需重新训练）
+
+在 Docker 内激活 `pointgpt`，进入 `/workspace`，同步最新脚本后运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/infer_ablation_punet.py \
+  --suite pcnet-gaussian-10k \
+  --variants scratch t1 single_step_train no_p2m equal_fusion \
+  --ablation-root experiments/ablation \
+  --full-checkpoint experiments/L_consistency_plus/ckpt-best.pth \
+  --data-root data \
+  --patch-batch 2 \
+  --device cuda:0 \
+  --output-dir "experiments/ablation_PCNet10k_1p2p_$(date +%Y%m%d_%H%M%S)_$$"
+```
+
+此模式默认顺序即上述五项，可省略 `--variants`，也可用它选择子集。
+只读取 PCNet 高斯 10K 的 1%/2% 两个场景，每场景 10 云：
+5 变体 × 2 条件 × 10 云 = 100 次整云评测，不加入 full/FC head/decoder reinit。
+仍为无 SOR、无其他后处理、不保存 XYZ；所有变体都计算 CD、P2M(area=0)、
+P2M(area=0.005)，质量指标均乘 1e4。
+
+| 变体 | 使用的已训练 checkpoint | 推理设置 |
+|---|---|---|
+| `scratch` | `experiments/ablation/abl_scratch/ckpt-best.pth` | T=10，eta=0.3 |
+| `t1` | `experiments/L_consistency_plus/ckpt-best.pth` | T=1，eta=1.0 |
+| `single_step_train` | `experiments/ablation/abl_single_step/ckpt-best.pth` | T=10，eta=0.3 |
+| `no_p2m` | `experiments/ablation/abl_no_p2m/ckpt-best.pth` | T=10，eta=0.3；仍计算 P2M 评测指标 |
+| `equal_fusion` | `experiments/L_consistency_plus/ckpt-best.pth` | T=10，eta=0.3；跨 patch fuse_tau_ratio=0 |
+
+`scratch` 指已从随机初始化训练完成的模型，测试时严格加载其权重，不重新随机初始化。
+T=1 沿用原单步推理基线的 eta=1.0；其余变体统一 T10。
+无软融合只关闭跨 patch 加权，组内融合保持原设置。
+
+数据路径（相对 `--data-root`）：
+- 干净点云：`PCNet/pointclouds/test/10000_poisson`。
+- 噪声点云：`PCNet/noisy/PCNet_10000_poisson_0.01` 和 `PCNet/noisy/PCNet_10000_poisson_0.02`。
+- 参考 mesh：`PCNet/meshes/test`；每个场景的 noisy/clean/mesh 必须同名配对。
+
+输出：`summary.csv`（10行）、`per_cloud.csv`（100行）、`overall.csv`（5行，
+每个变体对两个场景等权平均）及 `run_info.json`，行数不含表头。
+归档配置优先、配置回退、输出目录不得存在等规则沿用前述流程。
+可追加 `--dry-run` 只做文件/配置/数据配对预检，不运行推理或创建输出目录。
+
+
 ## 两模型泛化消融（T=10，无 SOR，不保存 XYZ）
 
 仍在 Docker 内已激活的 `pointgpt` 环境、`/workspace` 下运行：

@@ -6,6 +6,8 @@ T=1 inference、equal fusion、full 共8行；不包含原始坐标回归 PointG
 --suite generalization 只评测 FC head 和 decoder reinit，T=10：
 PUNet 四种其他噪声32条件 + PCNet高斯6条件，每个模型700云。
 追加 --exclude-punet-noise laplace 可跳过 Laplace，变为每模型30条件、540云。
+--suite pcnet-gaussian-10k 默认只评测 scratch、T=1、single-step training、no P2M、equal fusion：
+PCNet 高斯 10K 的 1%/2% 两条件，每变体20云，合计100云，使用已有训练权重。
 --dry-run 仅核验文件、配置和数据配对，不加载模型或写输出。
 """
 
@@ -41,6 +43,7 @@ ABLATION_FLAGS = ('causal_attn', 'decoder_random_init', 'fc_decoder',
                   'fusion_uniform', 'no_loss_weight')
 INFERENCE_FIELDS = ['steps', 'step_size', 'decay', 'fuse_tau_ratio', 'sor']
 GENERALIZATION_VARIANTS = ('fc_head', 'decoder_reinit')
+PCNET_ABLATION_VARIANTS = ('scratch', 't1', 'single_step_train', 'no_p2m', 'equal_fusion')
 OTHER_NOISE_FOLDERS = {
     'anisotropic_gaussian': ('cov', '_cov'),
     'laplace': ('lap', '_lap'),
@@ -51,9 +54,10 @@ OTHER_NOISE_FOLDERS = {
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suite', choices=('punet-gaussian', 'generalization'),
+    parser.add_argument('--suite', choices=('punet-gaussian', 'generalization', 'pcnet-gaussian-10k'),
                         default='punet-gaussian',
-                        help='generalization: PUNet四种其他噪声32条件 + PCNet高斯6条件')
+                        help='generalization: PUNet其他噪声 + PCNet高斯；'
+                             'pcnet-gaussian-10k: 仅PCNet高斯10K的1%/2%两个条件')
     parser.add_argument('--exclude-punet-noise', nargs='+', choices=OTHER_NOISE_FOLDERS,
                         default=[], help='仅generalization：跳过指定PUNet噪声，例如laplace；不影响PCNet')
     parser.add_argument('--ablation-root', type=Path, default=REPO_ROOT / 'experiments/ablation')
@@ -63,7 +67,8 @@ def parse_args(argv=None):
     parser.add_argument('--output-dir', type=Path, required=True,
                         help='必须是尚不存在的新目录；不会覆盖或续跑旧结果')
     parser.add_argument('--variants', nargs='+', choices=VARIANTS,
-                        help='默认高斯评测全部8行；generalization默认且只支持fc_head/decoder_reinit')
+                        help='PUNet高斯默认全部8行；generalization仅fc_head/decoder_reinit；'
+                             'pcnet-gaussian-10k默认scratch/t1/single_step_train/no_p2m/equal_fusion')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--patch-batch', type=int, default=None)
@@ -72,7 +77,12 @@ def parse_args(argv=None):
     if args.exclude_punet_noise and args.suite != 'generalization':
         parser.error('--exclude-punet-noise requires --suite generalization')
     if args.variants is None:
-        args.variants = list(GENERALIZATION_VARIANTS if args.suite == 'generalization' else VARIANTS)
+        default_variants = {
+            'punet-gaussian': tuple(VARIANTS),
+            'generalization': GENERALIZATION_VARIANTS,
+            'pcnet-gaussian-10k': PCNET_ABLATION_VARIANTS,
+        }
+        args.variants = list(default_variants[args.suite])
     if args.suite == 'generalization' and not set(args.variants) <= set(GENERALIZATION_VARIANTS):
         parser.error('generalization supports only fc_head and decoder_reinit (T=10)')
     if args.patch_batch is not None and args.patch_batch < 1:
@@ -91,6 +101,8 @@ def discover_cases(data_root, suite='punet-gaussian', exclude_punet_noise=()):
     if suite == 'punet-gaussian':
         conditions = [('PUNet', 'gaussian', n, noise)
                       for n in (10000, 50000) for noise in (0.01, 0.02, 0.025, 0.03)]
+    elif suite == 'pcnet-gaussian-10k':
+        conditions = [('PCNet', 'gaussian', 10000, noise) for noise in (0.01, 0.02)]
     elif suite == 'generalization':
         conditions = [('PUNet', family, n, noise) for family in OTHER_NOISE_FOLDERS if family not in excluded
                       for n in (10000, 50000) for noise in (0.01, 0.02, 0.025, 0.03)]
