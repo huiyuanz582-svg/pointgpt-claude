@@ -16,12 +16,19 @@ each T; throughput is the reciprocal of mean latency. Every scenario must
 contain the same T values. No missing conditions are silently dropped.
 The default output is ONE dual-axis figure for T = 5, 10, 15, 20. Use --steps
 to change the displayed T values and --format to choose PNG, PDF, or SVG.
+CD figure labels truncate to three decimal places without rounding; numeric
+calculations and exported source values retain their original precision.
 The original summaries are read only. --full-report optionally restores the
 multi-panel figures, tables, and text report from the earlier version.
+Use --t10-latency-csv tools/plot_data/t10_punet10k_efficiency_20261208.csv
+with the default single figure to replace only T=10 latency from a separate
+rerun. All CD values and other latencies stay unchanged. The console notes and
+.sources.json sidecar document the mixed sources; the figure has no footnotes.
 """
 
 import argparse
 import csv
+from decimal import Decimal, ROUND_DOWN
 import json
 import math
 from pathlib import Path
@@ -36,6 +43,11 @@ CONTEXT_KEYS = (
     "patch_batch", "patch_size", "fuse_tau_ratio", "warmup", "seed",
     "timed_region", "gpu", "torch", "cuda",
 )
+
+
+def format_cd(value):
+    """Display three decimal places by truncation; keep source values unchanged."""
+    return format(Decimal(str(value)).quantize(Decimal("0.001"), rounding=ROUND_DOWN), ".3f")
 
 
 def equivalent(a, b):
@@ -180,6 +192,89 @@ def load_scenarios(paths):
     return averaged, common, notes, scenario_rows
 
 
+def apply_t10_latency_csv(path, rows, context, scenario_rows):
+    """Replace only measured T=10 latency; retain every original CD value."""
+    required = {
+        "method", "dataset", "resolution", "noise_family", "noise", "steps",
+        "patch_batch", "sor", "warmup", "repeats", "n_clouds",
+        "timing_observations", "mean_latency_s",
+    }
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        missing = required - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError("{}: missing rerun columns {}".format(path, sorted(missing)))
+        raw_rows = list(reader)
+    if not raw_rows:
+        raise ValueError("{}: empty rerun CSV".format(path))
+
+    rerun = {}
+    for line, raw in enumerate(raw_rows, 2):
+        location = "{}:{}".format(path, line)
+        for key, expected in (("method", "PointGPT"), ("dataset", "PUNet"),
+                              ("noise_family", "gaussian")):
+            if not equivalent(raw.get(key), expected):
+                raise ValueError("{}: expected {}={}".format(location, key, expected))
+        for key, expected in (("resolution", 10000), ("steps", 10), ("patch_batch", 2),
+                              ("warmup", 2), ("repeats", 3), ("n_clouds", 20),
+                              ("timing_observations", 60)):
+            if numeric(raw, key, location, positive=True, integer=True) != expected:
+                raise ValueError("{}: expected {}={}".format(location, key, expected))
+        if str(raw.get("sor", "")).strip().lower() not in ("false", "off", "0"):
+            raise ValueError("{}: rerun must have SOR off".format(location))
+        noise = numeric(raw, "noise", location, positive=True)
+        if noise not in (0.01, 0.02, 0.03):
+            raise ValueError("{}: expected Gaussian noise 0.01, 0.02 or 0.03".format(location))
+        if noise in rerun:
+            raise ValueError("{}: duplicate rerun noise {}".format(path, noise))
+        latency = numeric(raw, "mean_latency_s", location, positive=True)
+        if raw.get("clouds_per_s") and not math.isclose(
+                numeric(raw, "clouds_per_s", location, positive=True),
+                1.0 / latency, rel_tol=1e-4):
+            raise ValueError("{}: inconsistent rerun throughput".format(location))
+        rerun[noise] = dict(raw, mean_latency_s=latency)
+
+    for key, expected in (("dataset", "PUNet"), ("resolution", 10000),
+                          ("noise_family", "gaussian"), ("patch_batch", 2)):
+        if key not in context or not equivalent(context[key], expected):
+            raise ValueError("Original sweep must establish {}={} for this rerun".format(key, expected))
+    if str(context.get("sor", "")).strip().lower() not in ("false", "off", "0"):
+        raise ValueError("Original sweep must establish SOR off for this rerun")
+
+    aggregate = next((row for row in rows if row["steps"] == 10), None)
+    matched = [row for row in scenario_rows if row["steps"] == 10]
+    if aggregate is None or not matched:
+        raise ValueError("T=10 must be included to apply its latency rerun")
+    noise_levels = [row["noise"] for row in matched]
+    if len(set(noise_levels)) != len(noise_levels) or not set(noise_levels) <= set(rerun):
+        raise ValueError("Rerun CSV must cover each selected noise level exactly once")
+    if any(row.get("n_clouds") != 20 for row in matched):
+        raise ValueError("Original T=10 must have 20 clouds per selected noise level")
+
+    # In a single-noise plot, aggregate and matched[0] are the same dict.
+    # Capture all original measurements before updating either representation.
+    original_mean = aggregate["mean_latency_s"]
+    changes = [dict(noise=row["noise"], original_mean_latency_s=row["mean_latency_s"],
+                    new_mean_latency_s=rerun[row["noise"]]["mean_latency_s"],
+                    original_source_csv=row["source_csv"]) for row in matched]
+    for row in matched:
+        row["original_mean_latency_s"] = row["mean_latency_s"]
+        row["mean_latency_s"] = rerun[row["noise"]]["mean_latency_s"]
+        row["clouds_per_s"] = 1.0 / row["mean_latency_s"]
+        row["latency_source_csv"] = str(path)
+    new_mean = math.fsum(item["new_mean_latency_s"] for item in changes) / len(changes)
+    aggregate.update(original_mean_latency_s=original_mean, mean_latency_s=new_mean,
+                     clouds_per_s=1.0 / new_mean, latency_source_csv=str(path))
+    context["t10_latency_override"] = dict(
+        source_csv=str(path), original_mean_latency_s=original_mean,
+        new_mean_latency_s=new_mean, per_noise=changes,
+        selected_rerun_rows=[rerun[noise] for noise in sorted(noise_levels)],
+        note="Only T=10 latency is replaced. All CD and other latencies retain the original sweep.",
+        provenance="User-provided summary; rerun hardware, checkpoint and timing records not independently verified.",
+        comparison_limit="Latency values come from different measurement runs; not a single controlled timing sweep.",
+    )
+
+
 def dominates(left, right):
     """Both measured objectives are minimized; at least one must be lower."""
     return (left["cd_x1e4"] <= right["cd_x1e4"]
@@ -231,8 +326,8 @@ def draw_single_figure(rows, selected, context, title, output_path, dpi):
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 11,
                          "pdf.fonttype": 42, "ps.fonttype": 42, "svg.fonttype": "none"})
     blue, orange = "#2867A5", "#C57020"
-    fig, cd_axis = plt.subplots(figsize=(8.8, 5.8))
-    fig.subplots_adjust(left=0.12, right=0.87, top=0.80, bottom=0.25)
+    fig, cd_axis = plt.subplots(figsize=(8.8, 4.9))
+    fig.subplots_adjust(left=0.12, right=0.87, top=0.80, bottom=0.14)
     time_axis = cd_axis.twinx()
     steps = [row["steps"] for row in rows]
     cd = [row["cd_x1e4"] for row in rows]
@@ -261,7 +356,7 @@ def draw_single_figure(rows, selected, context, title, output_path, dpi):
         ax.scatter(selected["steps"], selected[key], marker="*", s=200,
                    color=color, edgecolor="white", linewidth=0.8, zorder=5)
     for row in rows:
-        cd_axis.annotate("{:.4f}".format(row["cd_x1e4"]),
+        cd_axis.annotate(format_cd(row["cd_x1e4"]),
                          (row["steps"], row["cd_x1e4"]),
                          xytext=(0, 11 if row is rows[0] else -21),
                          textcoords="offset points", ha="center", color=blue, fontsize=10)
@@ -272,22 +367,6 @@ def draw_single_figure(rows, selected, context, title, output_path, dpi):
     fig.legend(handles=[cd_line, time_line], loc="upper center", bbox_to_anchor=(0.5, 0.91),
                ncol=2, frameon=False, fontsize=10)
 
-    if context.get("n_scenarios", 1) > 1:
-        labels = ["{:g}%".format(level * 100) for level in context["noise_levels"]]
-        mean_note = "Mean latency = (" + " + ".join("mean at " + label for label in labels)
-        mean_note += ") / {}.".format(len(labels))
-        counts = set(context.get("n_clouds_per_scenario", {}).values())
-        cloud_note = ("Each noise level: {} clouds. ".format(next(iter(counts)))
-                      if len(counts) == 1 and None not in counts else "Equal weight per noise level. ")
-    else:
-        mean_note = "Mean latency = total inference time / number of point clouds."
-        cloud_note = "{} clouds. ".format(context["n_clouds"]) if "n_clouds" in context else ""
-    gpu_note = " Measured on {}.".format(context["gpu"]) if "gpu" in context else ""
-    fig.text(0.5, 0.145, mean_note, ha="center", fontsize=9)
-    fig.text(0.5, 0.095, cloud_note + "Time covers the full T-step pipeline per cloud.",
-             ha="center", fontsize=9, color="#525B65")
-    fig.text(0.5, 0.045, "Stars mark T={}.".format(selected["steps"]) + gpu_note,
-             ha="center", fontsize=9, color="#525B65")
     fig.savefig(output_path, dpi=dpi, facecolor="white")
     plt.close(fig)
 
@@ -351,7 +430,7 @@ def draw_outputs(rows, selected, best, context, title, output_dir, dpi, scenario
     for ax in axes[:2]:
         ax.set_xticks([row["steps"] for row in rows])
         ax.axvline(selected_t, color=orange, linestyle="--", linewidth=1, alpha=0.7)
-    axes[0].annotate("T={}: {:.4f}".format(selected_t, selected["cd_x1e4"]),
+    axes[0].annotate("T={}: {}".format(selected_t, format_cd(selected["cd_x1e4"])),
                      xy=(selected_t, selected["cd_x1e4"]), xytext=(15, 24),
                      textcoords="offset points", fontsize=10, color=orange,
                      arrowprops=dict(arrowstyle="-", color=orange))
@@ -435,7 +514,7 @@ def draw_outputs(rows, selected, best, context, title, output_dir, dpi, scenario
     labels = ["T", "CD ($\\times 10^4$)\n(lower better)", "Latency\n(s/cloud)",
               "Throughput\n(clouds/s)", "Latency /\nT={}".format(selected_t),
               "CD gain vs T={}\n(%, + is better)".format(selected_t)]
-    cells = [[str(r["steps"]), "{:.4f}".format(r["cd_x1e4"]),
+    cells = [[str(r["steps"]), format_cd(r["cd_x1e4"]),
               "{:.3f}".format(r["mean_latency_s"]), "{:.4f}".format(r["clouds_per_s"]),
               "{:.2f}x".format(r["latency_vs_selected_x"]),
               "{:+.2f}".format(r["cd_improvement_vs_selected_pct"])
@@ -485,7 +564,7 @@ def draw_outputs(rows, selected, best, context, title, output_dir, dpi, scenario
             ax.set(title="Gaussian noise {:g}% | best T={}".format(100 * noise, local_best["steps"]),
                    xlabel="Iterations T", ylabel=r"CD ($\times 10^4$)")
             ax.set_xticks([row["steps"] for row in data])
-            ax.annotate("Best: {:.4f}".format(local_best["cd_x1e4"]),
+            ax.annotate("Best: {}".format(format_cd(local_best["cd_x1e4"])),
                         (local_best["steps"], local_best["cd_x1e4"]),
                         textcoords="offset points", xytext=(12, 25), fontsize=10,
                         color=green, arrowprops=dict(arrowstyle="-", color=green))
@@ -583,12 +662,19 @@ def main():
                         help="Format of the single output figure (default: png)")
     parser.add_argument("--full-report", action="store_true",
                         help="Opt in to the earlier multi-panel figures, CSV tables and text report")
+    parser.add_argument("--t10-latency-csv", type=Path,
+                        help="Replace only T=10 latency using a separate PUNet10k PB2 rerun summary; "
+                             "single-figure mode only; preserve all original CD values")
     parser.add_argument("--selected-t", type=int, default=10, help="Highlight this measured T (default: 10)")
     parser.add_argument("--title", help="Override the automatically inferred figure title")
     parser.add_argument("--dpi", type=int, default=220, help="PNG resolution (default: 220)")
     args = parser.parse_args()
     if bool(args.csvs) == bool(args.results_root):
         parser.error("Supply CSV paths OR --results-root, but not both.")
+    if args.t10_latency_csv and args.full_report:
+        parser.error("--t10-latency-csv supports the single figure only, not --full-report")
+    if args.t10_latency_csv and 10 not in args.steps:
+        parser.error("--t10-latency-csv requires T=10 in --steps")
     if args.dpi <= 0:
         parser.error("--dpi must be positive")
     if any(steps <= 0 for steps in args.steps) or len(set(args.steps)) != len(args.steps):
@@ -615,6 +701,11 @@ def main():
         rows = [row for row in rows if row["steps"] in requested_steps]
         scenario_rows = [row for row in scenario_rows if row["steps"] in requested_steps]
         context["included_steps"] = sorted(requested_steps)
+        if args.t10_latency_csv:
+            apply_t10_latency_csv(args.t10_latency_csv.expanduser().resolve(), rows, context, scenario_rows)
+            notes.append(context["t10_latency_override"]["note"])
+            notes.append(context["t10_latency_override"]["comparison_limit"])
+            notes.append(context["t10_latency_override"]["provenance"])
         selected, best = prepare_comparison(rows, args.selected_t)
         output_name = ("iteration_tradeoff_mean" if context.get("n_scenarios", 1) > 1
                        else "iteration_tradeoff") if args.full_report else "iteration_tradeoff_compact"
@@ -628,6 +719,15 @@ def main():
         else:
             output_path = output_dir / ("iteration_tradeoff." + args.format)
             draw_single_figure(rows, selected, context, args.title or default_title(context), output_path, args.dpi)
+            if args.t10_latency_csv:
+                provenance = dict(
+                    original_sweep_context={key: value for key, value in context.items()
+                                            if key != "t10_latency_override"},
+                    t10_latency_override=context["t10_latency_override"],
+                    plotted_rows=rows, scenario_rows=scenario_rows,
+                )
+                output_path.with_suffix(".sources.json").write_text(
+                    json.dumps(provenance, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, "Error: {}\n".format(exc))
     print("T       CD x 1e4    seconds/cloud    clouds/second    time / T={}".format(args.selected_t))
