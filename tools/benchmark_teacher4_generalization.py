@@ -150,8 +150,12 @@ def argument_parser():
     return parser
 
 
-def execute_plan(args, plan, script_path, output_prefix, protocol_path):
-    print_plan(plan)
+def execute_plan(args, plan, script_path, output_prefix, protocol_path, *,
+                 plan_printer=None, result_validator=None, report_builder=None):
+    plan_printer = print_plan if plan_printer is None else plan_printer
+    result_validator = validate_result if result_validator is None else result_validator
+    report_builder = build_report if report_builder is None else report_builder
+    plan_printer(plan)
     if args.plan_only:
         return
     for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
@@ -205,14 +209,14 @@ def execute_plan(args, plan, script_path, output_prefix, protocol_path):
                     if process.poll() is None:
                         process.terminate()
                         process.wait()
-        _, manifest, _, _ = validate_result(root, job, plan['settings'])
+        _, manifest, _, _ = result_validator(root, job, plan['settings'])
         if environment is not None and environment != manifest['environment']:
             raise ValueError('Hardware/software/precision settings changed between jobs')
         environment = manifest['environment']
     for variant in plan['variants']:
         if benchmark.sha256_file(variant['checkpoint']) != variant['checkpoint_sha256']:
             raise ValueError(f'Model checkpoint changed during the suite: {variant["id"]}')
-    build_report(root, plan)
+    report_builder(root, plan)
     benchmark.package(root)
 
 

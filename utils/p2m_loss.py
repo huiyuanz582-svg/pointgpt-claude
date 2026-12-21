@@ -5,6 +5,7 @@ from pytorch3d.loss import point_mesh_face_distance
 from pytorch3d.structures import Meshes, Pointclouds
 import trimesh
 import numpy as np
+import math
 
 def normalize_sphere(pc, radius=1.0):
     """
@@ -23,14 +24,17 @@ def normalize_sphere(pc, radius=1.0):
 
 def normalize_pcl(pc, center, scale):
     return (pc - center) / scale
-def point_mesh_bidir_distance_single_unit_sphere(pcl, verts, faces):
+
+
+def point_mesh_bidir_distance_single_unit_sphere(pcl, verts, faces, min_triangle_area=None):
     """
     Args:
         pcl:    (N, 3).
         verts:  (M, 3).
         faces:  LongTensor, (T, 3).
+        min_triangle_area: Optional PyTorch3D threshold. None retains the library default.
     Returns:
-        Squared pointwise distances, (N, ).
+        Scalar bidirectional point-mesh distance in the mesh unit sphere.
     """
     assert pcl.dim() == 2 and verts.dim() == 2 and faces.dim() == 2, 'Batch is not supported.'
     
@@ -46,12 +50,19 @@ def point_mesh_bidir_distance_single_unit_sphere(pcl, verts, faces):
     # Convert them to pytorch3d structures
     pcls = pytorch3d.structures.Pointclouds([pcl])
     meshes = pytorch3d.structures.Meshes([verts], [faces])
-    return pytorch3d.loss.point_mesh_face_distance(meshes, pcls)
+    if min_triangle_area is None:
+        # 保留历史调用的库默认值；新评估显式传入0.0，不修改训练/旧测试口径。
+        return pytorch3d.loss.point_mesh_face_distance(meshes, pcls)
+    min_triangle_area = float(min_triangle_area)
+    if not math.isfinite(min_triangle_area) or min_triangle_area < 0:
+        raise ValueError('min_triangle_area must be finite and nonnegative')
+    return pytorch3d.loss.point_mesh_face_distance(
+        meshes, pcls, min_triangle_area=min_triangle_area)
 
 _MESH_ROOT = os.environ.get(
     'PUNET_MESH_ROOT', 'data/ScoreDenoise/PUNet/meshes')
 
-def compute_p2m(pred_points, name, type):
+def compute_p2m(pred_points, name, type, min_triangle_area=None):
     # 跟随预测点所在设备。原先硬编码为默认 ``cuda``，当阶段 0 通过
     # --device 选择非 0 号卡时会产生跨设备张量错误。
     device = pred_points.device
@@ -61,7 +72,8 @@ def compute_p2m(pred_points, name, type):
     loss = point_mesh_bidir_distance_single_unit_sphere(
         pred_points,
         verts,
-        faces
+        faces,
+        min_triangle_area=min_triangle_area
     )
 
     return loss

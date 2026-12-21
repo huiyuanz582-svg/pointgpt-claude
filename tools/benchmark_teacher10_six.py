@@ -331,6 +331,16 @@ def worker(plan_path, job_index):
         from tools import runner_distill as runner
         from tools.runner_finetune import patch_based_denoise, sor_filter
 
+        if 'p2m_min_triangle_area' in settings:
+            import pytorch3d
+            from pytorch3d.loss import point_mesh_face_distance
+            try:
+                inspect.signature(point_mesh_face_distance).bind(
+                    None, None, min_triangle_area=settings['p2m_min_triangle_area'])
+            except TypeError as error:
+                raise RuntimeError('This evaluation requires PyTorch3D point_mesh_face_distance '
+                                   'with explicit min_triangle_area support') from error
+
         def seed():
             random.seed(settings['seed'])
             np.random.seed(settings['seed'])
@@ -418,6 +428,12 @@ def worker(plan_path, job_index):
                         quality_protocol=dict(cd='ChamferDistanceL2, clean unit sphere, x1e4',
                                               p2m='compute_p2m(test), bidirectional mesh unit sphere, x1e4',
                                               score='CD + 0.3 * P2M', aggregation='equal weight per cloud'))
+        if 'p2m_min_triangle_area' in settings:
+            environment['pytorch3d'] = str(getattr(pytorch3d, '__version__', 'unknown'))
+            manifest['quality_protocol'].update(
+                p2m_min_triangle_area=settings['p2m_min_triangle_area'],
+                sor_enabled=bool(config.get('sor_enable', True)),
+                surface_projection_enabled=bool(config.get('surface_projection', {}).get('enable', False)))
         write_json(output / 'manifest.json', manifest)
         # Metrics are evaluated only AFTER all timed repeats. Mesh/CD allocations
         # can therefore never pollute inference memory peaks or timing warmup.
@@ -484,7 +500,11 @@ def worker(plan_path, job_index):
                     print(f'[{variant["id"]}/{job["condition"]}] repeat={repeat + 1} '
                           f'{cloud["name"]}: {elapsed}', flush=True)
         ops = runner.baseline_metric_ops(config, device)
+        if 'p2m_min_triangle_area' in settings:
+            from functools import partial
+            ops['p2m'] = partial(ops['p2m'], min_triangle_area=settings['p2m_min_triangle_area'])
         quality, quality_sor = [], []
+        prediction_files = {}
         sor_config = copy.deepcopy(config)
         sor_config.sor_enable = True
         mesh_root = Path(ops['mesh_root'])
@@ -495,6 +515,19 @@ def worker(plan_path, job_index):
                 predictions[name].to(device), cloud['clean'], cloud['center'], cloud['scale'], name, config, ops)
             quality.append(dict(name=name, sigma0=job['noise'], input_points=job['points'],
                                 output_points=world.shape[0], **metrics))
+            if job.get('save_xyz', False):
+                if config.get('sor_enable', True) or config.get('surface_projection', {}).get('enable', False):
+                    raise ValueError('Saved XYZ requires the requested SOR/projection-disabled output')
+                target = output / 'predictions' / f'{name}.xyz'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_suffix('.xyz.tmp')
+                # 保存本轮指标使用的真实预测，恢复到输入/mesh原始坐标；不再推理或过滤。
+                np.savetxt(temporary, world.detach().cpu().numpy(), fmt='%.10f')
+                temporary.replace(target)
+                prediction_files[name] = dict(path=target.relative_to(output).as_posix(),
+                                              sha256=sha256_file(target), bytes=target.stat().st_size,
+                                              points=int(world.shape[0]), coordinate_space='world',
+                                              sor_enabled=False, quality_repeat=0)
             if job.get('evaluate_sor_both', False):
                 # Reuse the actual first timed SOR output; do not filter it a second time.
                 sor_input = predictions_sor[name] if measure_sor else predictions[name]
@@ -517,6 +550,8 @@ def worker(plan_path, job_index):
                 modes=['off', 'on'], same_prediction=True, nb_neighbors=20, std_ratio=2.0,
                 timing_includes_sor=measure_sor)
         manifest['quality_protocol']['mesh_root'] = str(mesh_root)
+        if job.get('save_xyz', False):
+            manifest['prediction_files'] = prediction_files
         write_json(output / 'manifest.json', manifest)
         summary = summarize(timings, quality, job['points'], settings['repeats'],
                             expected_clouds=expected_clouds, measure_efficiency=measure_efficiency)
