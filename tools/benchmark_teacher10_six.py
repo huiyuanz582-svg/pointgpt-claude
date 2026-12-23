@@ -33,6 +33,7 @@ from utils.denoise_benchmark_report import (
     read_result, summarize, write_csv, write_json)
 
 NODES = [0, 2, 5, 7, 10]
+NOISE_CALIBRATION_SCHEMA = 5
 SCHEDULE = dict(teacher_nodes=NODES, teacher_steps=10, teacher_eta=0.3, teacher_decay=0.95,
                 student_steps=4, student_eta=1.0,
                 student_decay=[0.95 ** (u - t) for t, u in zip(NODES[:-1], NODES[1:])])
@@ -304,6 +305,15 @@ def timed_inference(torch, infer, noisy, device, sor=None):
 def worker(plan_path, job_index):
     plan = load_json(plan_path)
     job, settings = plan['jobs'][job_index], plan['settings']
+    measure_efficiency = job.get('measure_efficiency', True)
+    measure_sor = job.get('measure_sor_efficiency', False)
+    calibration = job.get('calibration')
+    if calibration is not None:
+        from utils.noise_calibration import inference_sigma, quality_summary
+        if plan.get('schema_version') != NOISE_CALIBRATION_SCHEMA:
+            raise ValueError('Incompatible noise calibration plan')
+        if measure_efficiency or measure_sor or job.get('evaluate_sor_both') or job.get('save_xyz'):
+            raise ValueError('Noise calibration requires quality only, without SOR or XYZ export')
     if source_hashes(settings.get('extra_source_files', ())) != settings['source_sha256']:
         raise ValueError('Source files changed after the comparison plan was created')
     for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
@@ -372,14 +382,13 @@ def worker(plan_path, job_index):
             model.load_state_dict({k.replace('module.', ''): v for k, v in weights.items()}, strict=True)
         del weights, saved
         model = model.to(device).eval().requires_grad_(False)
-        parameters = sum(p.numel() for p in model.parameters())
         options = runner._patch_options(config, settings['patch_batch'])
 
-        def infer(noisy):
+        def infer(noisy, sigma0=job['noise']):
             with torch.no_grad():
                 if variant['kind'] == 'student':
-                    return runner.infer_student(model, noisy, job['noise'], options, teacher_nodes=NODES)
-                return patch_based_denoise(model, noisy, job['noise'], **options,
+                    return runner.infer_student(model, noisy, sigma0, options, teacher_nodes=NODES)
+                return patch_based_denoise(model, noisy, sigma0, **options,
                                           num_steps=variant['steps'], step_size=0.3, decay=0.95,
                                           return_trajectory=False, raise_on_memory_pressure=True)
 
@@ -398,8 +407,15 @@ def worker(plan_path, job_index):
                 array = tensor.detach().cpu().contiguous().numpy()
                 digest.update(str((array.shape, str(array.dtype))).encode())
                 digest.update(array.tobytes())
-            clouds.append(dict(name=name, noisy=noisy[0].clone(), clean=clean.clone(),
-                               center=tensors[2].clone(), scale=tensors[3].clone(), sha256=digest.hexdigest()))
+            cloud = dict(name=name, noisy=noisy[0].clone(), clean=clean.clone(), sigma0=job['noise'],
+                         center=tensors[2].clone(), scale=tensors[3].clone(), sha256=digest.hexdigest())
+            if calibration is not None:
+                # Preserve the directory label. The paired loader returns the clean
+                # radius before normalization, not a statistic of the noisy residual.
+                radius = float(cloud['scale'].item())
+                cloud['clean_radius'] = radius
+                cloud['sigma0'] = inference_sigma(job['dataset'], calibration, job['noise'], radius)
+            clouds.append(cloud)
         del loader
         expected_clouds = job.get('expected_clouds', 20)
         if len(clouds) != expected_clouds or len({c['name'] for c in clouds}) != expected_clouds:
@@ -419,15 +435,16 @@ def worker(plan_path, job_index):
                            cudnn_deterministic=torch.backends.cudnn.deterministic,
                            matmul_tf32=torch.backends.cuda.matmul.allow_tf32,
                            cudnn_tf32=torch.backends.cudnn.allow_tf32, precision='float32_no_autocast')
-        patches = max(1, int(options['seed_ratio'] * job['points'] / options['patch_size']))
         manifest = dict(job=job, settings=settings, config=config, environment=environment,
-                        checkpoint_epoch=checkpoint_epoch, parameters=parameters,
-                        patches_per_cloud=patches,
-                        model_calls_per_cloud=math.ceil(patches / settings['patch_batch']) * variant['steps'],
+                        checkpoint_epoch=checkpoint_epoch,
                         input_sha256={c['name']: c['sha256'] for c in clouds}, gpu_memory_limit=budget,
                         quality_protocol=dict(cd='ChamferDistanceL2, clean unit sphere, x1e4',
                                               p2m='compute_p2m(test), bidirectional mesh unit sphere, x1e4',
                                               score='CD + 0.3 * P2M', aggregation='equal weight per cloud'))
+        if calibration is None:
+            patches = max(1, int(options['seed_ratio'] * job['points'] / options['patch_size']))
+            manifest.update(parameters=sum(p.numel() for p in model.parameters()), patches_per_cloud=patches,
+                            model_calls_per_cloud=math.ceil(patches / settings['patch_batch']) * variant['steps'])
         if 'p2m_min_triangle_area' in settings:
             environment['pytorch3d'] = str(getattr(pytorch3d, '__version__', 'unknown'))
             manifest['quality_protocol'].update(
@@ -437,27 +454,27 @@ def worker(plan_path, job_index):
         write_json(output / 'manifest.json', manifest)
         # Metrics are evaluated only AFTER all timed repeats. Mesh/CD allocations
         # can therefore never pollute inference memory peaks or timing warmup.
-        measure_efficiency = job.get('measure_efficiency', True)
-        measure_sor = job.get('measure_sor_efficiency', False)
         if measure_sor and (not measure_efficiency or not job.get('evaluate_sor_both', False)):
             raise ValueError('SOR timing requires an efficiency scene with both SOR quality modes')
         torch.cuda.empty_cache()
-        warm_input = clouds[0]['noisy'].to(device)
-        for _ in range(settings['warmup'] if measure_efficiency else 0):
-            warm_output = infer(warm_input)
-            if measure_sor:
-                warm_sor = sor_filter(warm_output).to(device)
-                del warm_sor
-            torch.cuda.synchronize(device)
-            del warm_output
-        del warm_input
+        if measure_efficiency:
+            warm_input = clouds[0]['noisy'].to(device)
+            for _ in range(settings['warmup']):
+                warm_output = infer(warm_input)
+                if measure_sor:
+                    warm_sor = sor_filter(warm_output).to(device)
+                    del warm_sor
+                torch.cuda.synchronize(device)
+                del warm_output
+            del warm_input
         timings, predictions, timings_sor, predictions_sor = [], {}, [], {}
         timing_fields = ['name', 'repeat', 'input_points', 'output_points', 'latency_ms',
                          'allocated_before_bytes', 'peak_allocated_bytes', 'peak_reserved_bytes']
         with ExitStack() as stack:
-            handle = stack.enter_context((output / 'timing_runs.csv').open('w', newline='', encoding='utf-8'))
-            writer = csv.DictWriter(handle, fieldnames=timing_fields)
-            writer.writeheader()
+            if calibration is None:
+                handle = stack.enter_context((output / 'timing_runs.csv').open('w', newline='', encoding='utf-8'))
+                writer = csv.DictWriter(handle, fieldnames=timing_fields)
+                writer.writeheader()
             if measure_sor:
                 sor_handle = stack.enter_context(
                     (output / 'timing_runs_sor.csv').open('w', newline='', encoding='utf-8'))
@@ -471,7 +488,7 @@ def worker(plan_path, job_index):
                         prediction, row, sor_prediction, sor_row = timed_inference(
                             torch, infer, noisy, device, sor=sor_filter if measure_sor else None)
                     else:
-                        prediction = infer(noisy)
+                        prediction = infer(noisy, cloud['sigma0'])
                     if prediction.shape != noisy.shape or not bool(torch.isfinite(prediction).all()):
                         raise ValueError(f'Invalid denoised cloud: {cloud["name"]}')
                     if measure_efficiency:
@@ -513,8 +530,11 @@ def worker(plan_path, job_index):
             name = cloud['name']
             world, metrics = runner.evaluate_baseline_metrics(
                 predictions[name].to(device), cloud['clean'], cloud['center'], cloud['scale'], name, config, ops)
-            quality.append(dict(name=name, sigma0=job['noise'], input_points=job['points'],
+            quality.append(dict(name=name, sigma0=cloud['sigma0'], input_points=job['points'],
                                 output_points=world.shape[0], **metrics))
+            if calibration is not None:
+                quality[-1].update(calibration=calibration, nominal_sigma=job['noise'],
+                                   clean_radius=cloud['clean_radius'])
             if job.get('save_xyz', False):
                 if config.get('sor_enable', True) or config.get('surface_projection', {}).get('enable', False):
                     raise ValueError('Saved XYZ requires the requested SOR/projection-disabled output')
@@ -553,8 +573,11 @@ def worker(plan_path, job_index):
         if job.get('save_xyz', False):
             manifest['prediction_files'] = prediction_files
         write_json(output / 'manifest.json', manifest)
-        summary = summarize(timings, quality, job['points'], settings['repeats'],
-                            expected_clouds=expected_clouds, measure_efficiency=measure_efficiency)
+        if calibration is not None:
+            summary = quality_summary(job, quality)
+        else:
+            summary = summarize(timings, quality, job['points'], settings['repeats'],
+                                expected_clouds=expected_clouds, measure_efficiency=measure_efficiency)
         write_json(output / 'summary.json', dict(complete=True, **summary))
         print(json.dumps(summary, allow_nan=False), flush=True)
 
