@@ -332,7 +332,7 @@ def worker(plan_path, job_index):
     config = EasyDict(copy.deepcopy(job['config']))
     data = config.dataset._base_
     data.update(TEST_RESOLUTION=f'{job["points"]}_poisson', TEST_NOISE=job['noise'],
-                TEST_NOISY_DIR=f'PUNet_{job["points"]}_poisson_{job["noise"]:.2f}')
+                TEST_NOISY_DIR=f'PUNet_{job["points"]}_poisson_{job["noise"]:g}')
     output = plan_path.parent / job['variant']['id'] / job['condition']
     output.mkdir(parents=True, exist_ok=True)
     budget = apply_gpu_memory_limit(config, device)
