@@ -35,7 +35,7 @@ class SigmaTests(unittest.TestCase):
                                                nominal * factor / radius)
 
     def test_invalid_inputs_are_rejected_in_every_group(self):
-        for mode in 'ABCD':
+        for mode in 'ABCDE':
             for bad in (0.0, -0.1, math.inf, -math.inf, math.nan):
                 with self.subTest(mode=mode, bad=bad):
                     with self.assertRaises(ValueError):
@@ -43,7 +43,7 @@ class SigmaTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         inference_sigma('punet_cov', mode, 0.01, bad)
         with self.assertRaises(ValueError):
-            inference_sigma('punet_cov', 'E', 0.03, 1.0)
+            inference_sigma('punet_cov', 'F', 0.03, 1.0)
         with self.assertRaises(ValueError):
             inference_sigma('punet_gaussian', 'A', 0.03, 1.0)
 
@@ -54,6 +54,16 @@ class SigmaTests(unittest.TestCase):
                                           (0.02, 0.02), (0.025, 0.02), (0.03, 0.02)):
                     with self.subTest(family=family, radius=radius, nominal=nominal):
                         self.assertEqual(inference_sigma(family, 'D', nominal, radius), expected)
+
+    def test_e_uses_one_unclipped_factor_for_all_families(self):
+        for family in FACTORS:
+            for radius in (0.85, 1.1):
+                for nominal in (0.01, 0.02, 0.025, 0.03):
+                    with self.subTest(family=family, radius=radius, nominal=nominal):
+                        sigma = inference_sigma(family, 'E', nominal, radius)
+                        self.assertAlmostEqual(sigma, nominal / math.sqrt(5), places=14)
+                        sigma_b = inference_sigma(family, 'B', nominal, radius)
+                        self.assertEqual(sigma == sigma_b, family != 'punet_cov')
 
 
 def fixture(root, *, fault=None, full_grid=False):
@@ -127,6 +137,10 @@ class DiscoveryTests(unittest.TestCase):
                 discover_scenes(tmp, grid=calibration.ABD_SCENES)
 
 
+CPU_ENV = dict(device='cpu', torch='cpu', cuda=None, cudnn=None, pytorch3d='test', precision='fp32',
+               matmul_tf32=False, cudnn_tf32=False, cudnn_benchmark=False, cudnn_deterministic=False)
+
+
 def synthetic_result(root, job, settings):
     mode, nominal = job['calibration'], job['noise']
     rows = []
@@ -135,18 +149,20 @@ def synthetic_result(root, job, settings):
         rows.append(dict(name=name, input_points=job['points'], output_points=job['points'],
                          calibration=mode, nominal_sigma=nominal, clean_radius=radius,
                          sigma0=inference_sigma(job['dataset'], mode, nominal, radius),
-                         cd_x1e4={'A': 4, 'B': 3, 'C': 5, 'D': 2}[mode], p2m_x1e4=0))
+                         cd_x1e4={'A': 4, 'B': 3, 'C': 5, 'D': 2, 'E': 1.5}[mode], p2m_x1e4=0))
     hashes = {name: name for name in job['expected_names']}
-    manifest = dict(environment={'device': 'cpu'}, input_sha256=hashes, mesh_sha256=hashes)
+    manifest = dict(environment=CPU_ENV, input_sha256=hashes, mesh_sha256=hashes)
     return calibration.quality_summary(job, rows), manifest, rows, []
 
 
-def synthetic_round2(plan):
-    """Only the A/B raw records should be read, never C or pre-aggregated tables."""
+def synthetic_archive(plan, round2=None):
+    """Supply raw records only, with a nested round 2 ZIP for round 3."""
     buffer = io.BytesIO()
     with ZipFile(buffer, 'w') as archive:
         archive.writestr('plan.json', json.dumps(plan))
-        archive.writestr('summary.json', json.dumps(dict(complete=True, environment={'device': 'cpu'})))
+        archive.writestr('summary.json', json.dumps(dict(complete=True, environment=CPU_ENV)))
+        if round2 is not None:
+            archive.writestr('round2.zip', round2)
         for job in plan['jobs']:
             if job['calibration'] == 'C':
                 continue
@@ -218,6 +234,41 @@ class ReportTests(unittest.TestCase):
             self.assertIn(f'{job["points"]}_poisson_{nominal:g}', Path(job['noisy_dir']).name)
             self.assertTrue(job['condition'].endswith(f'_{nominal:g}__{group}'))
 
+    def test_round4_only_schedules_cov_e_and_preserves_paired_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp), full_grid=True)
+            scenes, _ = discover_scenes(tmp, grid=calibration.ABD_SCENES)
+        jobs = calibration.make_jobs(scenes, self.plan['variants'], self.plan['jobs'][0]['config'],
+                                     groups=calibration.ABDE_GROUPS)
+        mapping = {calibration.job_key(j): j for j in jobs}
+        sources = {key: calibration.origin(j, round4=True) for key, j in mapping.items()}
+        self.assertEqual(len(jobs), 384)
+        self.assertEqual(Counter(sources.values()), dict(new=32, round2=96, round3=144,
+                                                        same_as_A=48, same_as_B=64))
+        self.assertEqual({key for key, source in sources.items() if source == 'new'},
+                         {(('punet_cov', points, noise), model, 'E')
+                          for points in (10000, 50000) for noise in (0.01, 0.02, 0.025, 0.03)
+                          for model in calibration.MODELS})
+        for (scene, model, group), job in mapping.items():
+            family, _, nominal = scene
+            source = sources[scene, model, group]
+            self.assertFalse(job['measure_efficiency'])
+            self.assertEqual(job['config']['dataset']['_base_']['TEST_NOISE'], nominal)
+            if group == 'E':
+                self.assertEqual(source, 'new' if family == 'punet_cov' else 'same_as_B')
+            elif group == 'D':
+                self.assertEqual(source, 'same_as_A' if nominal <= 0.02 else 'round3')
+            else:
+                self.assertIn(group, ('A', 'B'))
+                self.assertEqual(source, 'round2' if nominal in (0.01, 0.03) else 'round3')
+            if source in ('same_as_A', 'same_as_B'):
+                measured = 'A' if group == 'D' else 'B'
+                original = mapping[scene, model, measured]
+                self.assertEqual(job['config'], original['config'])
+                self.assertEqual(job['input_files_sha256'], original['input_files_sha256'])
+                self.assertEqual(inference_sigma(family, group, nominal, 0.92),
+                                 inference_sigma(family, measured, nominal, 0.92))
+
     def test_sigma_must_match_each_cloud_radius(self):
         job = next(j for j in self.plan['jobs'] if j['calibration'] == 'C')
         _, _, rows, _ = synthetic_result(None, job, self.plan['settings'])
@@ -234,7 +285,7 @@ class ReportTests(unittest.TestCase):
             jobs = calibration.make_jobs(scenes, self.plan['variants'], self.plan['jobs'][0]['config'],
                                          groups=calibration.ABD_GROUPS)
             old = dict(self.plan, settings=dict(self.plan['settings'], source_sha256={}))
-            data = synthetic_round2(old)
+            data = synthetic_archive(old)
             plan = dict(old, jobs=jobs, settings=dict(old['settings']))
             with patch.object(calibration, 'ROUND2_SHA256', hashlib.sha256(data).hexdigest()):
                 calibration.prepare_abd(plan, data)
@@ -261,6 +312,55 @@ class ReportTests(unittest.TestCase):
                 plan['reused_jobs'][0]['input_files_sha256']['added.xyz'] = 'mismatch'
                 with self.assertRaises(ValueError):
                     calibration.read_round2(plan, data)
+
+    @patch.object(calibration, 'validate_result', new=synthetic_result)
+    def test_round4_nested_archive_and_cov_report(self):
+        old = dict(self.plan, settings=dict(self.plan['settings'], source_sha256={}))
+        round2 = synthetic_archive(old)
+        config = old['jobs'][0]['config']
+
+        def new_plan(scenes, groups):
+            jobs = calibration.make_jobs(scenes, old['variants'], config, groups=groups)
+            return dict(old, jobs=jobs, settings=dict(old['settings']))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                calibration, 'ROUND2_SHA256', hashlib.sha256(round2).hexdigest()):
+            root = Path(tmp)
+            fixture(root, full_grid=True)
+            scenes, _ = discover_scenes(root, grid=calibration.ABD_SCENES)
+            abd = new_plan(scenes, calibration.ABD_GROUPS)
+            calibration.prepare_abd(abd, round2)
+            round3 = synthetic_archive(abd, round2)
+            with patch.object(calibration, 'ROUND3_SHA256', hashlib.sha256(round3).hexdigest()):
+                cov, _ = discover_scenes(root, grid=calibration.COV_SCENES)
+                self.assertEqual(len(cov), 8)
+                plan = new_plan(cov + calibration.archived_non_cov_scenes(round3), calibration.ABDE_GROUPS)
+                calibration.prepare_abde(plan, round3)
+                self.assertEqual(len(plan['jobs']), 32)
+                self.assertTrue(all(j['dataset'] == 'punet_cov' and j['calibration'] == 'E'
+                                    for j in plan['jobs']))
+                calibration.build_report(root, plan, round3_data=round3)
+                self.assertEqual((root / 'round3.zip').read_bytes(), round3)
+                calibration.build_report(root, plan)  # Offline report uses the archived copy.
+                self.assertEqual(len(read_csv(root / 'summary.csv')), 384)
+                self.assertEqual(len(read_csv(root / 'per_cloud.csv')), 7680)
+                self.assertEqual(len(read_csv(root / 'model_comparison.csv')), 96)
+                self.assertEqual(len(read_csv(root / 'cov_e_vs_b.csv')), 32)
+                e = read_csv(root / 'e_summary.csv')
+                self.assertEqual(Counter(r['source_round'] for r in e), {'2': 32, '3': 32, '4': 32})
+                for row in e:
+                    self.assertEqual(row['calibration'], 'E')
+                    self.assertAlmostEqual(float(row['k']), 1 / math.sqrt(5))
+                    self.assertEqual(row['source_calibration'], 'E' if row['dataset'] == 'punet_cov' else 'B')
+                for row in read_csv(root / 'comparison.csv'):
+                    expected = -50 if row['dataset'] == 'punet_cov' else 0
+                    self.assertEqual(float(row['E_vs_B_cd_change_pct']), expected)
+                    self.assertEqual(row['E_vs_B_p2m_change_pct'], '')
+                with self.assertRaises(ValueError):
+                    calibration.read_round3(plan, round3 + b'changed')
+                plan['jobs'][0], plan['reused_jobs'][0] = plan['reused_jobs'][0], plan['jobs'][0]
+                with self.assertRaises(ValueError):
+                    calibration.validate_plan(plan)
 
     def test_resume_reads_quality_only_and_rejects_changed_metrics(self):
         job = next(j for j in self.plan['jobs'] if j['calibration'] == 'C')

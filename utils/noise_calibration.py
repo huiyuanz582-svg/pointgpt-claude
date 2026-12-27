@@ -26,7 +26,14 @@ GROUPS = ('A', 'B', 'C')
 ABD_MODE = 'noise_calibration_abd'
 ABD_SCENES = tuple(product(FACTORS, (10000, 50000), (0.01, 0.02, 0.025, 0.03)))
 ABD_GROUPS = ('A', 'B', 'D')
+E_MODE = 'noise_calibration_e'
+E_FACTOR = 1 / math.sqrt(5)
+ABDE_GROUPS = ABD_GROUPS + ('E',)
+COV_SCENES = tuple(s for s in ABD_SCENES if s[0] == 'punet_cov')
+GRIDS = {MODE: (SCENES, GROUPS), ABD_MODE: (ABD_SCENES, ABD_GROUPS), E_MODE: (ABD_SCENES, ABDE_GROUPS)}
 ROUND2_SHA256 = 'c3906e324409a4a225e0f233c0340780b8185dee2cc2335a714ae6f96317e689'
+ROUND3_FILENAME = 'noise_calibration_abd_20261224_080247_29304.zip'
+ROUND3_SHA256 = 'e4fc132a8d562115d52bc858fd93a80c22b32ddabb16c1349c2aa7114d9c17a2'
 MODELS = {'teacher_10': ('teacher', 10), 'teacher_4': ('teacher', 4),
           'student_baseline': ('student', 4), 'student_local_endpoint': ('student', 4)}
 CLOUDS = 20
@@ -38,13 +45,14 @@ METRICS = ('cd_x1e4', 'p2m_x1e4', 'score')
 
 def inference_sigma(family, mode, nominal, radius):
     """Convert the directory label to the scalar passed to either model."""
-    if family not in FACTORS or mode not in GROUPS + ('D',):
+    if family not in FACTORS or mode not in GROUPS + ('D', 'E'):
         raise ValueError(f'Unknown noise family or calibration: {family}, {mode}')
     if not all(math.isfinite(x) and x > 0 for x in (nominal, radius)):
         raise ValueError('Nominal noise and the clean normalization radius must be finite and positive')
     if mode == 'D':
         return min(0.020, max(0.005, nominal))
-    sigma = nominal if mode == 'A' else nominal * FACTORS[family]
+    factor = E_FACTOR if mode == 'E' else FACTORS[family]
+    sigma = nominal if mode == 'A' else nominal * factor
     if mode == 'C':
         sigma /= radius
     if not math.isfinite(sigma) or sigma <= 0:
@@ -52,13 +60,15 @@ def inference_sigma(family, mode, nominal, radius):
     return sigma
 
 
-def origin(job):
-    """Classification for the A/B/D suite. Equivalent D rows reference the matching A result."""
+def origin(job, *, round4=False):
+    """Distinguish new inference, previous measurements and equivalent parameter settings."""
+    if round4 and job['calibration'] == 'E':
+        return 'new' if job['dataset'] == 'punet_cov' else 'same_as_B'
     if job['calibration'] == 'D' and 0.005 <= job['noise'] <= 0.020:
         return 'same_as_A'
     if job['calibration'] in ('A', 'B') and job['noise'] in (0.01, 0.03):
         return 'round2'
-    return 'new'
+    return 'round3' if round4 else 'new'
 
 
 def discover_scenes(data_root, *, other_noise_root=None, punet_root=None, grid=SCENES):
@@ -71,6 +81,8 @@ def discover_scenes(data_root, *, other_noise_root=None, punet_root=None, grid=S
         if family is None:
             ignored.append(dict(path=str(directory), reason=reason))
             continue
+        if grid == COV_SCENES and family != 'punet_cov':
+            continue  # Non-cov measurements and input identities come from the round 3 archive.
         key = (family, *parse_scene(directory, other))
         if key not in grid:
             ignored.append(dict(path=str(directory), reason='outside_calibration_grid'))
@@ -121,9 +133,10 @@ def job_key(job):
 
 def validate_plan(plan):
     settings = plan['settings']
-    abd = plan.get('benchmark_mode') == ABD_MODE
+    suite = plan.get('benchmark_mode')
+    round4 = suite == E_MODE
     required = dict(warmup=0, repeats=0, vote_times=1, patch_batch=1, factors=FACTORS, **PROTOCOL)
-    if (plan.get('benchmark_mode') not in (MODE, ABD_MODE) or plan.get('schema_version') != SCHEMA
+    if (suite not in GRIDS or plan.get('schema_version') != SCHEMA
             or any(settings.get(k) != v for k, v in required.items())):
         raise ValueError('Expected the quality-only noise calibration protocol')
     variants = {v['id']: v for v in plan['variants']}
@@ -134,13 +147,17 @@ def validate_plan(plan):
             or len({v['checkpoint_sha256'] for v in variants.values()}) != 3):
         raise ValueError('Expected one teacher at 10 and 4 steps and two distinct Student4 checkpoints')
     jobs = plan['jobs']
-    if abd:
+    if suite != MODE:
         if (plan.get('round2_sha256') != ROUND2_SHA256 or not settings.get('round2_environment')
-                or any(origin(j) != 'new' for j in jobs)
-                or any(origin(j) == 'new' for j in plan['reused_jobs'])):
-            raise ValueError('Incorrect A/B/D job routing or round 2 reference')
+                or any(origin(j, round4=round4) != 'new' for j in jobs)
+                or any(origin(j, round4=round4) == 'new' for j in plan['reused_jobs'])):
+            raise ValueError('Incorrect job routing or round 2 reference')
+        if round4 and (plan.get('round3_sha256') != ROUND3_SHA256 or not settings.get('round3_environment')
+                       or settings.get('e_factor') != E_FACTOR or len(jobs) != 32):
+            raise ValueError('Expected the round 3 reference and exactly 32 new cov E jobs')
         jobs = jobs + plan['reused_jobs']
-    remaining = set(product(ABD_SCENES if abd else SCENES, MODELS, ABD_GROUPS if abd else GROUPS))
+    grid, groups = GRIDS[suite]
+    remaining = set(product(grid, MODELS, groups))
     reference = {}
     for job in jobs:
         key = job_key(job)
@@ -200,13 +217,15 @@ def validate_records(job, settings, manifest, saved, quality):
             or any(set(manifest[k]) != set(job['expected_names']) for k in ('input_sha256', 'mesh_sha256'))
             or saved != dict(complete=True, **summary)):
         raise ValueError(f'Incompatible or incomplete calibration results: {job_key(job)}')
-    if 'round2_environment' in settings:
+    for reference in ('round2_environment', 'round3_environment'):
+        if reference not in settings:
+            continue
         # Physical device selection and host metadata may differ across rounds.
-        previous = settings['round2_environment']
+        previous = settings[reference]
         for key in ('torch', 'cuda', 'cudnn', 'pytorch3d', 'precision', 'matmul_tf32',
                     'cudnn_tf32', 'cudnn_benchmark', 'cudnn_deterministic'):
             if manifest['environment'][key] != previous[key]:
-                raise ValueError(f'Incompatible round 2 runtime setting: {key}')
+                raise ValueError(f'Incompatible {reference} setting: {key}')
     return summary, manifest, quality, []
 
 
@@ -222,29 +241,49 @@ def _portable_job(job):
     return result
 
 
+def _verified_archive(data, digest, name):
+    """Only read records from the original ZIP. Never extract or execute archived source files."""
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f'Expected the original {name}, unchanged')
+    return ZipFile(io.BytesIO(data))
+
+
+def _reference(plan, archive, suite):
+    old = json.loads(archive.read('plan.json'))
+    validate_plan(old)
+    previous = json.loads(archive.read('summary.json'))
+    if old['benchmark_mode'] != suite or not previous['complete']:
+        raise ValueError(f'Incomplete {suite} reference')
+    settings = plan['settings']
+    for key, value in old['settings'].items():
+        if key not in ('extra_source_files', 'source_sha256', 'device', 'round2_environment') and settings[key] != value:
+            raise ValueError(f'Changed between rounds: {key}')
+    # Only the calibration entry point and helpers implement a new protocol.
+    changed = {'tools/benchmark_noise_calibration.py', 'utils/noise_calibration.py'}
+    for name, digest in old['settings']['source_sha256'].items():
+        if suite == MODE and name == 'tools/benchmark_teacher10_six.py':
+            # Round 3 preserved 0.025 in the worker's fallback directory label.
+            worker = archive.read('source/' + name).replace(b'\r\n', b'\n')
+            digest = hashlib.sha256(worker.replace(b'{job["noise"]:.2f}', b'{job["noise"]:g}', 1)).hexdigest()
+        if name not in changed and settings['source_sha256'].get(name) != digest:
+            raise ValueError(f'Source changed since {suite}: {name}')
+    return old, previous['environment']
+
+
+def _archived_result(archive, prior, settings, environment):
+    folder = f'{prior["variant"]["id"]}/{prior["condition"]}/'
+    manifest = json.loads(archive.read(folder + 'manifest.json'))
+    if manifest['environment'] != environment:
+        raise ValueError(f'Inconsistent archived environment: {folder}')
+    saved = json.loads(archive.read(folder + 'summary.json'))
+    raw = archive.read(folder + 'test_metrics.csv').decode('utf-8-sig')
+    quality = list(csv.DictReader(io.StringIO(raw)))
+    return validate_records(prior, settings, manifest, saved, quality)
+
+
 def read_round2(plan, data):
-    """Read the verified original ZIP in memory. Never extract or execute its source files."""
-    if hashlib.sha256(data).hexdigest() != ROUND2_SHA256:
-        raise ValueError('Expected the original noise_calibration_20261223_080955_13022.zip, unchanged')
-    with ZipFile(io.BytesIO(data)) as archive:
-        old = json.loads(archive.read('plan.json'))
-        validate_plan(old)
-        previous = json.loads(archive.read('summary.json'))
-        if old['benchmark_mode'] != MODE or not previous['complete']:
-            raise ValueError('Incomplete round 2 calibration')
-        settings = plan['settings']
-        for key, value in old['settings'].items():
-            if key not in ('extra_source_files', 'source_sha256', 'device') and settings[key] != value:
-                raise ValueError(f'Changed between rounds: {key}')
-        # Only the calibration entry point and helpers implement a new protocol.
-        changed = {'tools/benchmark_noise_calibration.py', 'utils/noise_calibration.py'}
-        for name, digest in old['settings']['source_sha256'].items():
-            if name == 'tools/benchmark_teacher10_six.py':
-                # The shared worker must be identical apart from preserving 0.025 in its fallback label.
-                worker = archive.read('source/' + name).replace(b'\r\n', b'\n')
-                digest = hashlib.sha256(worker.replace(b'{job["noise"]:.2f}', b'{job["noise"]:g}', 1)).hexdigest()
-            if name not in changed and settings['source_sha256'].get(name) != digest:
-                raise ValueError(f'Source changed since round 2: {name}')
+    with _verified_archive(data, ROUND2_SHA256, 'noise_calibration_20261223_080955_13022.zip') as archive:
+        old, environment = _reference(plan, archive, MODE)
         original = {job_key(j): j for j in old['jobs']}
         records = {}
         for job in plan['reused_jobs']:
@@ -254,17 +293,47 @@ def read_round2(plan, data):
             prior = original[key]
             if _portable_job(prior) != _portable_job(job):
                 raise ValueError(f'Round 2 inputs, config or weights do not match: {key}')
-            folder = f'{prior["variant"]["id"]}/{prior["condition"]}/'
-            manifest = json.loads(archive.read(folder + 'manifest.json'))
-            if manifest['environment'] != previous['environment']:
-                raise ValueError(f'Inconsistent round 2 environment: {key}')
-            saved = json.loads(archive.read(folder + 'summary.json'))
-            raw = archive.read(folder + 'test_metrics.csv').decode('utf-8-sig')
-            quality = list(csv.DictReader(io.StringIO(raw)))
-            records[key] = validate_records(prior, old['settings'], manifest, saved, quality)
+            records[key] = _archived_result(archive, prior, old['settings'], environment)
     if len(records) != 96:
         raise ValueError('Expected 96 distinct round 2 A/B results')
-    return records, previous['environment']
+    return records, environment
+
+
+def archived_non_cov_scenes(data):
+    """Reuse scene identities from round 3 without reopening discrete or uniform_ball data."""
+    with _verified_archive(data, ROUND3_SHA256, ROUND3_FILENAME) as archive:
+        prior = json.loads(archive.read('plan.json'))
+    scenes = []
+    for job in prior['jobs'] + prior['reused_jobs']:
+        scene, model, mode = job_key(job)
+        if scene[0] == 'punet_cov' or model != 'teacher_10' or mode != 'A':
+            continue
+        template = {k: v for k, v in job.items() if k not in ('variant', 'config', 'calibration')}
+        template['condition'] = job['condition'].rsplit('__', 1)[0]
+        scenes.append(template)
+    return scenes
+
+
+def read_round3(plan, data):
+    """Recover 240 measured tasks, validating both generations against the current plan."""
+    with _verified_archive(data, ROUND3_SHA256, ROUND3_FILENAME) as archive:
+        old, environment = _reference(plan, archive, ABD_MODE)
+        records, env2 = read_round2(old, archive.read('round2.zip'))
+        if env2 != old['settings']['round2_environment']:
+            raise ValueError('Round 2 environment metadata mismatch')
+        original = {job_key(j): j for j in old['jobs'] + old['reused_jobs']}
+        for job in plan['reused_jobs']:
+            if job['calibration'] == 'E':
+                continue  # Equivalent to B, checked as an exact pair in the report.
+            key = job_key(job)
+            prior = original[key]
+            if _portable_job(prior) != _portable_job(job):
+                raise ValueError(f'Round 3 inputs, config or weights do not match: {key}')
+            if origin(job, round4=True) == 'round3':
+                records[key] = _archived_result(archive, prior, old['settings'], environment)
+    if len(records) != 240:
+        raise ValueError('Incomplete round 3 measured results')
+    return records, environment, env2
 
 
 def prepare_abd(plan, data):
@@ -278,21 +347,38 @@ def prepare_abd(plan, data):
     validate_plan(plan)
 
 
-def build_report(root, plan, *, round2_data=None):
+def prepare_abde(plan, data):
+    jobs = plan['jobs']
+    plan.update(benchmark_mode=E_MODE, round2_sha256=ROUND2_SHA256, round3_sha256=ROUND3_SHA256,
+                jobs=[j for j in jobs if origin(j, round4=True) == 'new'],
+                reused_jobs=[j for j in jobs if origin(j, round4=True) != 'new'])
+    _, env3, env2 = read_round3(plan, data)
+    plan['settings'].update(round2_environment=env2, round3_environment=env3, e_factor=E_FACTOR)
+    validate_plan(plan)
+
+
+def build_report(root, plan, *, round2_data=None, round3_data=None):
     """Only publish paired comparisons after validating every task and input."""
     validate_plan(plan)
     root = Path(root)
-    abd = plan['benchmark_mode'] == ABD_MODE
-    grid, groups = (ABD_SCENES, ABD_GROUPS) if abd else (SCENES, GROUPS)
+    suite = plan['benchmark_mode']
+    extended, round4 = suite != MODE, suite == E_MODE
+    grid, groups = GRIDS[suite]
     records = {}
-    if abd:
-        snapshot = root / 'round2.zip'
-        data = snapshot.read_bytes() if round2_data is None else round2_data
-        records, previous = read_round2(plan, data)
+    if extended:
+        snapshot = root / ('round3.zip' if round4 else 'round2.zip')
+        supplied = round3_data if round4 else round2_data
+        data = snapshot.read_bytes() if supplied is None else supplied
+        if round4:
+            records, env3, previous = read_round3(plan, data)
+            if env3 != plan['settings']['round3_environment']:
+                raise ValueError('Round 3 environment metadata mismatch')
+        else:
+            records, previous = read_round2(plan, data)
         if previous != plan['settings']['round2_environment']:
             raise ValueError('Round 2 environment metadata mismatch')
-        if round2_data is not None:
-            temporary = root / 'round2.zip.tmp'
+        if supplied is not None:
+            temporary = snapshot.with_suffix('.zip.tmp')
             temporary.write_bytes(data)
             temporary.replace(snapshot)
     rows, per_cloud, comparisons, by_model = [], [], [], []
@@ -306,26 +392,28 @@ def build_report(root, plan, *, round2_data=None):
             raise ValueError('Environment changed between calibration jobs')
         environment = manifest['environment']
     jobs = {job_key(j): j for j in plan['jobs'] + plan.get('reused_jobs', [])}
+    sources = {key: origin(job, round4=round4) if extended else 'new' for key, job in jobs.items()}
+    source_round = {'round2': 2, 'round3': 3, 'new': 4 if round4 else 3}
     for scene, model, mode in product(grid, MODELS, groups):
         job = jobs[scene, model, mode]
-        source = origin(job) if abd else 'new'
-        measured = 'A' if source == 'same_as_A' else mode
+        source = sources[scene, model, mode]
+        measured = {'same_as_A': 'A', 'same_as_B': 'B'}.get(source, mode)
         summary, manifest, quality, _ = records[scene, model, measured]
-        if source == 'same_as_A':
+        if measured != mode:
             # Keep original measurements intact. Only the logical label changes.
-            quality = [dict(r, calibration='D') for r in quality]
+            quality = [dict(r, calibration=mode) for r in quality]
             if quality_summary(job, quality) != summary:
-                raise ValueError(f'D differs from A for {scene}/{model}')
+                raise ValueError(f'{mode} differs from {measured} for {scene}/{model}')
         family, points, noise = scene
         fingerprint = (manifest['input_sha256'], manifest['mesh_sha256'],
                        [(r['name'], float(r['clean_radius'])) for r in quality])
         if reference.setdefault(scene, fingerprint) != fingerprint:
             raise ValueError(f'Unpaired inputs, meshes or clean radii in {scene}: {model}/{mode}')
         identity = dict(dataset=family, points=points, nominal_sigma=noise, model=model,
-                        calibration=mode, k=FACTORS[family])
-        if abd:
+                        calibration=mode, k=E_FACTOR if mode == 'E' else FACTORS[family])
+        if extended:
             source_job = jobs[scene, model, measured]
-            identity.update(origin=source, source_round=2 if origin(source_job) == 'round2' else 3,
+            identity.update(origin=source, source_round=source_round[sources[scene, model, measured]],
                             source_calibration=measured, source_condition=source_job['condition'])
         rows.append(dict(identity, **summary))
         per_cloud.extend(dict(identity, **r) for r in quality)
@@ -338,8 +426,8 @@ def build_report(root, plan, *, round2_data=None):
             baseline = results[scene, model, 'A']
             for mode in groups:
                 current = results[scene, model, mode]
-                if abd:
-                    row[f'{mode}_origin'] = origin(jobs[scene, model, mode])
+                if extended:
+                    row[f'{mode}_origin'] = sources[scene, model, mode]
                 row[f'{mode}_sigma0_mean'] = current['sigma0_mean']
                 for metric in METRICS:
                     row[f'{mode}_{metric}'] = current[metric]
@@ -347,38 +435,55 @@ def build_report(root, plan, *, round2_data=None):
                         ref = baseline[metric]
                         field = metric.split('_')[0]
                         row[f'{mode}_{field}_change_pct'] = 100 * (current[metric] / ref - 1) if ref else None
-            if abd:
+            if extended:
                 for metric in METRICS:
                     b_value, d_value = (results[scene, model, group][metric] for group in ('B', 'D'))
                     field = metric.split('_')[0]
                     row[f'B_vs_D_{field}_change_pct'] = 100 * (b_value / d_value - 1) if d_value else None
+                    if round4:
+                        e_value = results[scene, model, 'E'][metric]
+                        row[f'E_vs_B_{field}_change_pct'] = 100 * (e_value / b_value - 1) if b_value else None
             comparisons.append(row)
         for mode in groups:
             row = dict(scene_id, calibration=mode)
-            if abd:
-                row['origin'] = origin(jobs[scene, 'teacher_10', mode])
+            if extended:
+                row['origin'] = sources[scene, 'teacher_10', mode]
             for model in MODELS:
                 for metric in METRICS:
                     row[f'{model}_{metric}'] = results[scene, model, mode][metric]
             by_model.append(row)
 
-    write_csv(root / 'summary.csv', rows)
-    write_csv(root / 'per_cloud.csv', per_cloud)
-    write_csv(root / 'comparison.csv', comparisons)
-    write_csv(root / 'model_comparison.csv', by_model)
     formulas = dict(A='nominal_sigma', B='nominal_sigma * k')
     extra = {}
-    if abd:
+    if extended:
         formulas['D'] = 'clip(nominal_sigma, 0.005, 0.020)'
         counts = dict(Counter(row['origin'] for row in rows))
-        if counts != dict(new=144, round2=96, same_as_A=48) or len(per_cloud) != 5760:
-            raise ValueError('Incomplete A/B/D report')
+        expected = dict(new=144, round2=96, same_as_A=48)
+        if round4:
+            expected.update(new=32, round3=144, same_as_B=64)
+        if counts != expected or len(per_cloud) != sum(expected.values()) * CLOUDS:
+            raise ValueError(f'Incomplete {suite} report')
         extra.update(origin_counts=counts, round2_sha256=plan['round2_sha256'],
                      round2_environment=previous, logical_rows=len(rows), logical_cloud_rows=len(per_cloud),
                      distinct_measured_jobs=len(records), new_cloud_evaluations=len(plan['jobs']) * CLOUDS,
                      B_vs_D_change_pct='100 * (B / D - 1), negative favors B, blank if D is zero')
     else:
         formulas['C'] = 'nominal_sigma * k / clean_radius'
+    if round4:
+        formulas['E'] = 'nominal_sigma / sqrt(5)'
+        e_rows = [row for row in rows if row['calibration'] == 'E']
+        cov = [row for row in comparisons if row['dataset'] == 'punet_cov']
+        if len(cov) != 32 or len(e_rows) != 96 or len(records) != 272:
+            raise ValueError('Incomplete E comparison')
+        extra.update(round3_sha256=plan['round3_sha256'], round3_environment=env3,
+                     e_factor=E_FACTOR, e_rows=len(e_rows), e_reused_from_B=counts['same_as_B'],
+                     E_vs_B_change_pct='100 * (E / B - 1), negative favors E, blank if B is zero')
+        write_csv(root / 'e_summary.csv', e_rows)
+        write_csv(root / 'cov_e_vs_b.csv', cov)
+    write_csv(root / 'summary.csv', rows)
+    write_csv(root / 'per_cloud.csv', per_cloud)
+    write_csv(root / 'comparison.csv', comparisons)
+    write_csv(root / 'model_comparison.csv', by_model)
     write_json(root / 'summary.json', dict(
         complete=True, benchmark_mode=plan['benchmark_mode'], scenes=len(grid), models=list(MODELS),
         groups=list(groups), jobs=len(plan['jobs']), cloud_evaluations=len(plan['jobs']) * CLOUDS,

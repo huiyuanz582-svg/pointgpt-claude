@@ -1,8 +1,9 @@
-"""PUNet quality only. Default A/B/C, or round 3 A/B/D with --reuse_zip ROUND2.zip."""
+"""PUNet quality only. Default A/B/C, --reuse_zip for A/B/D, --round4 for A/B/D/E."""
 
 import argparse
 from datetime import datetime
 from functools import partial
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -15,12 +16,14 @@ for entry in (ROOT, ROOT / 'tools'):
 import benchmark_generalization_comparison as comparison
 import benchmark_teacher4_generalization as generalization
 from utils.noise_calibration import (
-    ABD_GROUPS, ABD_MODE, ABD_SCENES, CLOUDS, FACTORS, GROUPS, MODE, PROTOCOL, SCENES, SCHEMA,
-    build_report, discover_scenes, make_jobs, prepare_abd, validate_plan, validate_result)
+    ABDE_GROUPS, ABD_GROUPS, ABD_MODE, ABD_SCENES, CLOUDS, COV_SCENES, E_MODE, FACTORS, GROUPS, MODE,
+    PROTOCOL, ROUND3_FILENAME, ROUND3_SHA256, SCENES, SCHEMA, archived_non_cov_scenes, build_report,
+    discover_scenes, make_jobs, prepare_abd, prepare_abde, validate_plan, validate_result)
 
 benchmark = generalization.benchmark
 PROTOCOL_PATH = 'docs/noise_calibration.md'
 ABD_PROTOCOL_PATH = 'docs/noise_calibration_abd.md'
+E_PROTOCOL_PATH = 'docs/noise_calibration_e.md'
 EXTRA_SOURCES = comparison.EXTRA_SOURCES + (
     'tools/benchmark_noise_calibration.py', 'utils/noise_calibration.py',
     'utils/student4_full_benchmark.py', 'datasets/scoredenoise/transforms.py', PROTOCOL_PATH)
@@ -30,7 +33,22 @@ VANILLA = STAGE2 / 'basic_10to4_seed0_20261118_084517_40/train/ckpt-best.pth'
 METHOD = STAGE2 / 'mixed_10to4_local_endpoint_finetune_1epoch_seed0_20261118_035447_40/train/ckpt-best.pth'
 
 
-def make_plan(args, round2_data=None):
+def round3_input(location):
+    candidates = ([ROOT / 'experiments' / ROUND3_FILENAME, ROOT / 'output/noise_e_input/round3.zip',
+                   ROOT / ROUND3_FILENAME] if location == 'auto' else [Path(location).expanduser()])
+    for path in candidates:
+        if path.is_file():
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != ROUND3_SHA256:
+                print(f'Ignoring nonmatching round 3 ZIP: {path}', flush=True)
+                continue
+            print(f'ROUND3_ZIP={path.resolve()}', flush=True)
+            return data
+    raise ValueError(f'No matching round 3 ZIP at {candidates}. Use --round4 /path/to/{ROUND3_FILENAME} '
+                     'or extract noise_calibration_e_bundle.zip into the project root.')
+
+
+def make_plan(args, round2_data=None, round3_data=None):
     if getattr(benchmark, 'NOISE_CALIBRATION_SCHEMA', None) != SCHEMA:
         raise RuntimeError('Sync the matching tools/benchmark_teacher10_six.py before running calibration')
     config_path = ROOT / generalization.DEFAULT_CONFIG
@@ -46,10 +64,17 @@ def make_plan(args, round2_data=None):
                                    6, config['model']),
         comparison.student_variant(args.method_ckpt, 'student_local_endpoint', comparison.METHOD_SHA256,
                                    1, config['model'])])
-    abd = round2_data is not None
-    extra_sources = EXTRA_SOURCES + ((ABD_PROTOCOL_PATH,) if abd else ())
+    extra_sources, grid, groups = EXTRA_SOURCES, SCENES, GROUPS
+    if round3_data is not None:
+        extra_sources += (ABD_PROTOCOL_PATH, E_PROTOCOL_PATH)
+        grid, groups = COV_SCENES, ABDE_GROUPS
+    elif round2_data is not None:
+        extra_sources += (ABD_PROTOCOL_PATH,)
+        grid, groups = ABD_SCENES, ABD_GROUPS
     scenes, ignored = discover_scenes(args.data_root, other_noise_root=args.other_noise_root,
-                                      punet_root=args.punet_root, grid=ABD_SCENES if abd else SCENES)
+                                      punet_root=args.punet_root, grid=grid)
+    if round3_data is not None:
+        scenes.extend(archived_non_cov_scenes(round3_data))
     settings = dict(
         seed=args.seed, device=args.device, cpu_threads=int(config.get('cpu_threads', 8)),
         patch_batch=1, warmup=0, repeats=0, vote_times=1, precision='float32, no autocast',
@@ -59,9 +84,11 @@ def make_plan(args, round2_data=None):
         source_sha256=benchmark.source_hashes(extra_sources), **PROTOCOL)
     plan = dict(schema_version=SCHEMA, benchmark_mode=MODE, settings=settings, variants=variants,
                 config_files_sha256={str(p): benchmark.sha256_file(p) for p in (config_path, dataset_path) if p},
-                jobs=make_jobs(scenes, variants, config, groups=ABD_GROUPS if abd else GROUPS),
+                jobs=make_jobs(scenes, variants, config, groups=groups),
                 ignored_directories=ignored)
-    if abd:
+    if round3_data is not None:
+        prepare_abde(plan, round3_data)
+    elif round2_data is not None:
         prepare_abd(plan, round2_data)
     else:
         validate_plan(plan)
@@ -71,6 +98,14 @@ def make_plan(args, round2_data=None):
 def print_plan(plan):
     print('Teacher10 / Teacher4 / Vanilla4 / Local+Endpoint4 | CD and P2M x1e4 only | '
           'min_triangle_area=0.0 | SOR and projection off', flush=True)
+    if plan['benchmark_mode'] == E_MODE:
+        print('Round 4: E = s / sqrt(5) for all noise families. Round 3 and nested round 2 verified.\n'
+              'Only cov E runs: 8 scenes x 4 models = 32 jobs, 640 clouds. No timing.\n'
+              'Discrete and uniform_ball E reuse 64 matching B results. Total A/B/D/E: 384 rows.', flush=True)
+        for job in plan['jobs']:
+            if job['variant']['id'] == 'teacher_10':
+                print(f'  {job["condition"]}  {job["noisy_dir"]}', flush=True)
+        return
     if plan['benchmark_mode'] == ABD_MODE:
         print('Round 3: A = s, B = s*k, D = clip(s, 0.005, 0.020). Round 2 ZIP verified.\n'
               '1%: reuse A/B, D=A | 2%: run A/B, D=A | 2.5%: run A/B/D | 3%: reuse A/B, run D.\n'
@@ -100,7 +135,10 @@ def main():
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--output_root', type=Path)
-    parser.add_argument('--reuse_zip', type=Path, help='Start A/B/D using the original round 2 ZIP')
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument('--reuse_zip', type=Path, help='Start A/B/D using the original round 2 ZIP')
+    suite.add_argument('--round4', nargs='?', const='auto', metavar='ROUND3_ZIP',
+                       help='Run only cov E using the original round 3 ZIP (auto-detected by default)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--resume', action='store_true', help='Validate completed jobs and run missing jobs')
     mode.add_argument('--plan_only', action='store_true', help='Check paths and hashes without loading models')
@@ -125,16 +163,21 @@ def main():
         parser.error('Use a nonnegative device, a uint32 seed and no manual job selection')
     if args.resume and args.output_root is None:
         parser.error('--resume requires the existing --output_root')
+    try:
+        round3_data = round3_input(args.round4) if args.round4 is not None else None
+    except ValueError as error:
+        parser.error(str(error))
+    round2_data = args.reuse_zip.expanduser().read_bytes() if args.reuse_zip else None
+    plan = make_plan(args, round2_data, round3_data)
+    prefix = plan['benchmark_mode']
     if args.output_root is None:
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        prefix = ABD_MODE if args.reuse_zip else MODE
         args.output_root = ROOT / 'experiments' / f'{prefix}_{stamp}_{os.getpid()}'
-    round2_data = args.reuse_zip.expanduser().read_bytes() if args.reuse_zip else None
-    plan = make_plan(args, round2_data)
+    protocol = {MODE: PROTOCOL_PATH, ABD_MODE: ABD_PROTOCOL_PATH, E_MODE: E_PROTOCOL_PATH}[prefix]
     generalization.execute_plan(
-        args, plan, __file__, plan['benchmark_mode'], ABD_PROTOCOL_PATH if args.reuse_zip else PROTOCOL_PATH,
+        args, plan, __file__, prefix, protocol,
         plan_printer=print_plan, result_validator=validate_result,
-        report_builder=partial(build_report, round2_data=round2_data))
+        report_builder=partial(build_report, round2_data=round2_data, round3_data=round3_data))
 
 
 if __name__ == '__main__':
