@@ -1,4 +1,4 @@
-"""Evaluate six frozen PointGPT variants on PUNet Gaussian noise (quality only)."""
+"""Evaluate the six frozen PointGPT variants or the two new PUNet controls."""
 
 import argparse
 import csv
@@ -20,6 +20,7 @@ for entry in (ROOT, ROOT / 'tools'):
 import benchmark_generalization_comparison as comparison
 import benchmark_teacher4_generalization as suite
 from utils import gaussian_ablation as ablation
+from utils import gaussian_controls as controls
 from utils.gaussian_ablation_models import build_variants
 from utils.teacher4_generalization import scene_job
 
@@ -31,6 +32,14 @@ EXTRA_SOURCES = comparison.EXTRA_SOURCES + (
     'datasets/scoredenoise/transforms.py', PROTOCOL)
 
 
+def sources_for(mode):
+    return EXTRA_SOURCES + (controls.EXTRA_SOURCES if mode == controls.MODE else ('utils/gaussian_controls.py',))
+
+
+def protocol_for(mode):
+    return controls.PROTOCOL if mode == controls.MODE else PROTOCOL
+
+
 def make_plan(args):
     scenes = ablation.discover_scenes(args.data_root, punet_root=args.punet_root,
                                        punet_noisy_root=args.punet_noisy_root)
@@ -38,16 +47,23 @@ def make_plan(args):
     config, dataset_path = suite.load_config(config_path, 1)
     if config['distillation'] != benchmark.SCHEDULE:
         raise ValueError('Expected the frozen 10-to-4 schedule [0,2,5,7,10]')
-    variants = build_variants(args.experiments_root, config['model'])
+    mode = controls.MODE if args.controls_root else ablation.MODE
+    sources = sources_for(mode)
+    inputs = [config_path] + ([dataset_path] if dataset_path else [])
+    if args.controls_root:
+        controls.check_eval_config(config)
+        variants = controls.build_variants(args.controls_root, args.experiments_root, benchmark)
+        inputs.extend(ROOT / name for name in controls.CONFIGS.values())
+    else:
+        variants = build_variants(args.experiments_root, config['model'])
     settings = dict(seed=0, device=args.device, warmup=0, repeats=1, patch_batch=1,
                     cpu_threads=int(config.get('cpu_threads', 8)), vote_times=1,
                     precision='float32, no autocast', teacher_step_size=0.3, teacher_decay=0.95,
                     student_teacher_nodes=benchmark.NODES, student_eta=1.0,
                     student_decay=benchmark.SCHEDULE['student_decay'], sigma0='nominal',
-                    measure_efficiency=False, extra_source_files=list(EXTRA_SOURCES),
-                    source_sha256=benchmark.source_hashes(EXTRA_SOURCES), **ablation.PROTOCOL)
-    inputs = [config_path] + ([dataset_path] if dataset_path else [])
-    plan = dict(schema_version=1, benchmark_mode=ablation.MODE, settings=settings,
+                    measure_efficiency=False, extra_source_files=list(sources),
+                    source_sha256=benchmark.source_hashes(sources), **ablation.PROTOCOL)
+    plan = dict(schema_version=1, benchmark_mode=mode, settings=settings,
                 config_files_sha256={str(p): benchmark.sha256_file(p) for p in inputs},
                 variants=variants,
                 jobs=[scene_job(scene, v, config) for scene in scenes for v in variants])
@@ -56,14 +72,17 @@ def make_plan(args):
 
 
 def print_plan(plan):
+    labels = ablation.labels(plan['benchmark_mode'])
+    counts = ablation.expected_counts(plan['benchmark_mode'])
     print('PUNet Gaussian | CD/P2M x1e4 | min_triangle_area=0.0 | no SOR/projection/timing')
     for v in plan['variants']:
-        print(f'{ablation.LABELS[v["id"]]}: {v["steps"]} steps, epoch {v["expected_epoch"]}, '
+        print(f'{labels[v["id"]]}: {v["steps"]} steps, epoch {v["expected_epoch"]}, '
               f'{v["checkpoint"]}')
     for job in plan['jobs']:
-        if job['variant']['id'] == 'teacher_10':
+        if job['variant']['id'] == plan['variants'][0]['id']:
             print(f'{job["points"]} / {job["noise"]:.1%}: {job["noisy_dir"]}')
-    print('6 models x 8 scenes x 20 clouds = 960 predictions. Resume unit: model + scene.', flush=True)
+    print(f'{counts["models"]} models x 8 scenes x 20 clouds = {counts["quality_rows"]} predictions. '
+          'Resume unit: model + scene.', flush=True)
 
 
 def run_worker(path, index):
@@ -100,26 +119,46 @@ def check_snapshots(root, plan, *, restore=False):
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f'Invalid archived source/config: {target}')
 
+    mode = plan['benchmark_mode']
+    protocol = protocol_for(mode)
     sources = plan['settings']['source_sha256']
-    if set(sources) != set(benchmark.SOURCES + EXTRA_SOURCES):
+    # Original six-model archives predate the controls module.
+    legacy = mode == ablation.MODE and set(sources) == set(benchmark.SOURCES + EXTRA_SOURCES)
+    if not legacy and set(sources) != set(benchmark.SOURCES + sources_for(mode)):
         raise ValueError('Unexpected source list in plan')
     for name, digest in sources.items():
         check(root / 'source' / name, ROOT / name, digest, True)
-    check(root / 'measurement_protocol.md', ROOT / PROTOCOL, sources[PROTOCOL], True)
+    check(root / 'measurement_protocol.md', ROOT / protocol, sources[protocol], True)
     for i, (name, digest) in enumerate(plan['config_files_sha256'].items()):
         check(root / 'configs' / f'{i}_{PureWindowsPath(name).name}', Path(name), digest)
 
 
-def finish(root, plan):
+def finish(root, plan, *, offline=False):
     check_tree(root)
     if benchmark.load_json(root / 'plan.json') != plan:
         raise ValueError('Plan changed during evaluation')
     ablation.validate_plan(plan)
     check_snapshots(root, plan)
+    if plan['benchmark_mode'] == controls.MODE:
+        for v in plan['variants']:
+            for name in benchmark.TRAIN_RECORDS:
+                target = root / 'training' / v['id'] / name
+                expected = v['training_record_sha256'][name]
+                if not offline:
+                    data = (Path(v['train_root']) / name).read_bytes()
+                    if hashlib.sha256(data).hexdigest() != expected:
+                        raise ValueError(f'Training records changed during evaluation: {name}')
+                    if not target.exists():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = target.with_suffix(target.suffix + '.tmp')
+                        tmp.write_bytes(data)
+                        tmp.replace(target)
+                if benchmark.sha256_file(target) != expected:
+                    raise ValueError(f'Invalid archived training record: {target}')
     ablation.build_report(root, plan)
 
 
-def verify_archive(archive):
+def verify_archive(archive, mode=ablation.MODE, controls_root=None):
     """Check a finished run without loading weights, writing files or starting workers."""
     with ZipFile(archive) as result:
         bad = result.testzip()
@@ -130,14 +169,29 @@ def verify_archive(archive):
             raise ValueError('Duplicate ZIP entries')
         plan = json.loads(result.read('plan.json'))
         ablation.validate_plan(plan)
+        if plan['benchmark_mode'] != mode:
+            raise ValueError('ZIP is from a different ablation roster')
+        counts = ablation.expected_counts(mode)
+        if mode == controls.MODE:
+            for v in plan['variants']:
+                if controls_root is not None:
+                    train = (controls_root / controls.FOLDERS[v['id']] / 'train').resolve()
+                    checkpoint = train / Path(v['checkpoint']).name
+                    if (str(train) != v['train_root'] or (checkpoint.exists()
+                            and benchmark.sha256_file(checkpoint) != v['checkpoint_sha256'])):
+                        raise ValueError('Existing ZIP belongs to a different training run. Choose a new output root.')
+                for name in benchmark.TRAIN_RECORDS:
+                    data = result.read(f'training/{v["id"]}/{name}')
+                    if hashlib.sha256(data).hexdigest() != v['training_record_sha256'][name]:
+                        raise ValueError(f'Invalid training record in ZIP: {name}')
         summary = json.loads(result.read('summary.json'))
-        if (summary.get('complete') is not True or summary.get('counts') != ablation.COUNTS
-                or summary.get('benchmark_mode') != ablation.MODE or summary.get('settings') != plan['settings']):
+        if (summary.get('complete') is not True or summary.get('counts') != counts
+                or summary.get('benchmark_mode') != mode or summary.get('settings') != plan['settings']):
             raise ValueError('Unexpected or incomplete result ZIP')
         for table, count in (('comparison', 'models'), ('summary', 'jobs'), ('per_cloud', 'quality_rows')):
             with result.open(table + '.csv') as stream:
                 rows = csv.DictReader(io.TextIOWrapper(stream, encoding='utf-8-sig'))
-                if sum(1 for _ in rows) != ablation.COUNTS[count]:
+                if sum(1 for _ in rows) != counts[count]:
                     raise ValueError(f'Incomplete ZIP table: {table}.csv')
         for job in plan['jobs']:
             folder = f"{job['variant']['id']}/{job['condition']}/"
@@ -150,11 +204,12 @@ def verify_archive(archive):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--experiments_root', type=Path, default=ROOT / 'experiments')
+    parser.add_argument('--controls_root', type=Path, help='Evaluate only B1 and A0+B3 from this training root')
     parser.add_argument('--data_root', type=Path, default=ROOT / 'data')
     parser.add_argument('--punet_root', type=Path)
     parser.add_argument('--punet_noisy_root', type=Path)
     parser.add_argument('--device', type=int, default=0)
-    parser.add_argument('--output_root', type=Path, default=ROOT / 'experiments/punet_gaussian_ablation_v1')
+    parser.add_argument('--output_root', type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--resume', action='store_true', help='Continue an identical plan; validate completed jobs')
     mode.add_argument('--auto_resume', action='store_true', help='Start, resume, or verify an existing result ZIP')
@@ -169,12 +224,15 @@ def main():
         return
     if args.job_index is not None or args.device < 0:
         parser.error('Invalid job index or device')
+    roster = controls.MODE if args.controls_root else ablation.MODE
+    if args.output_root is None:
+        args.output_root = args.experiments_root / (roster + '_v1')
     root = (args.report_only or args.output_root).expanduser()
     if root.is_symlink():
         raise ValueError(f'Refusing result directory symlink: {root}')
     root = root.resolve()
     if args.report_only:
-        finish(root, benchmark.load_json(root / 'plan.json'))
+        finish(root, benchmark.load_json(root / 'plan.json'), offline=True)
         print(f'RESULT_ROOT={root}')
         return
 
@@ -182,7 +240,7 @@ def main():
     if args.auto_resume:
         if archive.is_file() and not archive.is_symlink():
             print('Existing result ZIP found. Checking archive only; no new inference.', flush=True)
-            verify_archive(archive)
+            verify_archive(archive, roster, args.controls_root)
             return
         args.resume = (root / 'plan.json').is_file()
     if not args.plan_only:
@@ -204,10 +262,10 @@ def main():
         if benchmark.load_json(root / 'plan.json') != plan:
             raise ValueError('Resume requires identical checkpoints, inputs, code, config and protocol')
         check_snapshots(root, plan, restore=True)
-    suite.execute_plan(args, plan, __file__, ablation.MODE, PROTOCOL, plan_printer=print_plan,
+    suite.execute_plan(args, plan, __file__, roster, protocol_for(roster), plan_printer=print_plan,
                        result_validator=ablation.validate_result, report_builder=finish)
     if not args.plan_only:
-        verify_archive(archive)
+        verify_archive(archive, roster)
 
 
 if __name__ == '__main__':

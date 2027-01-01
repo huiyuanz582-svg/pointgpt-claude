@@ -203,9 +203,21 @@ def validate_student(saved, variant):
         return
     manifest = variant['training_manifest']
     config = manifest['config']
+    # A fixed-budget comparison can require the trained last checkpoint even
+    # when initial validation won. Keep the best-only rule for all prior runs.
+    best = variant['epoch']
+    if variant.get('checkpoint_validation') == 'controls_epoch1':
+        best = variant['best_epoch']
+        selection = saved.get('selection') or {}
+        if (variant['id'] not in ('student_local_only', 'student_baseline_joint')
+                or variant['epoch'] != 1 or best not in (0, 1)
+                or selection.get('best_epoch') != best
+                or selection.get('best_value') != variant['best_validation_score']
+                or saved.get('best_val_rollout_score') != variant['best_validation_score']):
+            raise ValueError('Fixed epoch-1 checkpoint has inconsistent best tracking')
     if (saved.get('epoch') != variant['epoch'] or saved.get('distillation') != SCHEDULE
             or saved.get('model_config') != config['model']
-            or saved.get('best_epoch') != variant['epoch']):
+            or saved.get('best_epoch') != best):
         raise ValueError('Selected checkpoint does not match training metadata')
     selection = saved.get('selection', {})
     if selection.get('metric') != 'val_rollout_score' or not math.isclose(
