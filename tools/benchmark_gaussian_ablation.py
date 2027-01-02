@@ -1,4 +1,4 @@
-"""Evaluate the six frozen PointGPT variants or the two new PUNet controls."""
+"""Evaluate the six frozen PointGPT variants or one pair of PUNet controls."""
 
 import argparse
 import csv
@@ -33,11 +33,17 @@ EXTRA_SOURCES = comparison.EXTRA_SOURCES + (
 
 
 def sources_for(mode):
-    return EXTRA_SOURCES + (controls.EXTRA_SOURCES if mode == controls.MODE else ('utils/gaussian_controls.py',))
+    return EXTRA_SOURCES + (controls.EXTRA_SOURCES if mode in controls.ROSTERS else ('utils/gaussian_controls.py',))
 
 
 def protocol_for(mode):
-    return controls.PROTOCOL if mode == controls.MODE else PROTOCOL
+    return controls.PROTOCOL if mode in controls.ROSTERS else PROTOCOL
+
+
+def roster_for(args):
+    if getattr(args, 'a0', False):
+        return controls.A0_MODE
+    return controls.MODE if args.controls_root else ablation.MODE
 
 
 def make_plan(args):
@@ -47,13 +53,13 @@ def make_plan(args):
     config, dataset_path = suite.load_config(config_path, 1)
     if config['distillation'] != benchmark.SCHEDULE:
         raise ValueError('Expected the frozen 10-to-4 schedule [0,2,5,7,10]')
-    mode = controls.MODE if args.controls_root else ablation.MODE
+    mode = roster_for(args)
     sources = sources_for(mode)
     inputs = [config_path] + ([dataset_path] if dataset_path else [])
-    if args.controls_root:
+    if mode in controls.ROSTERS:
         controls.check_eval_config(config)
-        variants = controls.build_variants(args.controls_root, args.experiments_root, benchmark)
-        inputs.extend(ROOT / name for name in controls.CONFIGS.values())
+        variants = controls.build_variants(args.controls_root, args.experiments_root, benchmark, mode=mode)
+        inputs.extend(ROOT / controls.CONFIGS[role] for role in controls.ROSTERS[mode])
     else:
         variants = build_variants(args.experiments_root, config['model'])
     settings = dict(seed=0, device=args.device, warmup=0, repeats=1, patch_batch=1,
@@ -139,7 +145,7 @@ def finish(root, plan, *, offline=False):
         raise ValueError('Plan changed during evaluation')
     ablation.validate_plan(plan)
     check_snapshots(root, plan)
-    if plan['benchmark_mode'] == controls.MODE:
+    if plan['benchmark_mode'] in controls.ROSTERS:
         for v in plan['variants']:
             for name in benchmark.TRAIN_RECORDS:
                 target = root / 'training' / v['id'] / name
@@ -158,6 +164,27 @@ def finish(root, plan, *, offline=False):
     ablation.build_report(root, plan)
 
 
+def verify_tables(result, plan):
+    """Match each model, scene and cloud to the plan, including the evaluated epoch."""
+    mode = plan['benchmark_mode']
+    expected = {'comparison': [dict(method=label, variant=role) for role, label in ablation.labels(mode).items()],
+                'summary': [], 'per_cloud': []}
+    for job in plan['jobs']:
+        identity = ablation.job_identity(job, mode)
+        expected['summary'].append(dict(identity, checkpoint_sha256=job['variant']['checkpoint_sha256']))
+        expected['per_cloud'].extend(dict(identity, name=name) for name in job['expected_names'])
+    for table, records in expected.items():
+        fields = tuple(records[0])
+        keys = {tuple(str(record[k]) for k in fields) for record in records}
+        with result.open(table + '.csv') as stream:
+            rows = csv.DictReader(io.TextIOWrapper(stream, encoding='utf-8-sig'))
+            actual = [tuple(row.get(k) for k in fields) for row in rows]
+        if len(actual) != len(records):
+            raise ValueError(f'Incomplete ZIP table: {table}.csv')
+        if set(actual) != keys:
+            raise ValueError(f'Duplicate or incorrect ZIP row identity: {table}.csv')
+
+
 def verify_archive(archive, mode=ablation.MODE, controls_root=None):
     """Check a finished run without loading weights, writing files or starting workers."""
     with ZipFile(archive) as result:
@@ -172,7 +199,7 @@ def verify_archive(archive, mode=ablation.MODE, controls_root=None):
         if plan['benchmark_mode'] != mode:
             raise ValueError('ZIP is from a different ablation roster')
         counts = ablation.expected_counts(mode)
-        if mode == controls.MODE:
+        if mode in controls.ROSTERS:
             for v in plan['variants']:
                 if controls_root is not None:
                     train = (controls_root / controls.FOLDERS[v['id']] / 'train').resolve()
@@ -188,11 +215,7 @@ def verify_archive(archive, mode=ablation.MODE, controls_root=None):
         if (summary.get('complete') is not True or summary.get('counts') != counts
                 or summary.get('benchmark_mode') != mode or summary.get('settings') != plan['settings']):
             raise ValueError('Unexpected or incomplete result ZIP')
-        for table, count in (('comparison', 'models'), ('summary', 'jobs'), ('per_cloud', 'quality_rows')):
-            with result.open(table + '.csv') as stream:
-                rows = csv.DictReader(io.TextIOWrapper(stream, encoding='utf-8-sig'))
-                if sum(1 for _ in rows) != counts[count]:
-                    raise ValueError(f'Incomplete ZIP table: {table}.csv')
+        verify_tables(result, plan)
         for job in plan['jobs']:
             folder = f"{job['variant']['id']}/{job['condition']}/"
             if any(folder + name not in files for name in
@@ -204,7 +227,8 @@ def verify_archive(archive, mode=ablation.MODE, controls_root=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--experiments_root', type=Path, default=ROOT / 'experiments')
-    parser.add_argument('--controls_root', type=Path, help='Evaluate only B1 and A0+B3 from this training root')
+    parser.add_argument('--controls_root', type=Path, help='Training root for B1 and A0+B3, or the --a0 pair')
+    parser.add_argument('--a0', action='store_true', help='Evaluate A0+B1 and A0+B2 under --controls_root')
     parser.add_argument('--data_root', type=Path, default=ROOT / 'data')
     parser.add_argument('--punet_root', type=Path)
     parser.add_argument('--punet_noisy_root', type=Path)
@@ -224,7 +248,9 @@ def main():
         return
     if args.job_index is not None or args.device < 0:
         parser.error('Invalid job index or device')
-    roster = controls.MODE if args.controls_root else ablation.MODE
+    if args.a0 and not args.controls_root and not args.report_only:
+        parser.error('--a0 requires --controls_root')
+    roster = roster_for(args)
     if args.output_root is None:
         args.output_root = args.experiments_root / (roster + '_v1')
     root = (args.report_only or args.output_root).expanduser()

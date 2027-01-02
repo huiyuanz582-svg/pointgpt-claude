@@ -1,4 +1,4 @@
-"""Manual one-epoch B1 and A0+B3 controls, followed by the PUNet eight-scene grid."""
+"""Train and evaluate one pair of PUNet controls. Use --a0 for A0+B1 and A0+B2."""
 
 import argparse
 import os
@@ -17,6 +17,8 @@ from utils import gaussian_controls as controls
 benchmark = evaluation.benchmark
 PUNET = ROOT / 'data/ScoreDenoise/PUNet'
 NOISY = ROOT / 'data/ScoreDenoise/examples/pointclouds/test'
+TRAIN_ROOTS = {controls.MODE: 'input_ablation/gaussian_controls_v1',
+               controls.A0_MODE: 'input_ablation/gaussian_a0_controls_v1'}
 
 
 def training_config(role):
@@ -64,12 +66,14 @@ def history(experiments):
 
 
 def prepare(args, roles):
-    """Resolve both initializations before spending GPU time on either run."""
+    """Check both runs before starting the first one, sharing only the initial weights."""
+    mode = controls.A0_MODE if getattr(args, 'a0', False) else controls.MODE
     controls.check_sources(benchmark)
     teacher = controls.initial_checkpoint(args.experiments_root, 'teacher_10', benchmark)
     pending = []
+    initial_weights = {}
     if args.action in ('all', 'check'):
-        benchmark.source_hashes(evaluation.sources_for(controls.MODE))
+        benchmark.source_hashes(evaluation.sources_for(mode))
         config, _ = evaluation.suite.load_config(ROOT / evaluation.suite.DEFAULT_CONFIG, 1)
         controls.check_eval_config(config)
         scenes = evaluation.ablation.discover_scenes(ROOT / 'data', punet_root=PUNET, punet_noisy_root=NOISY)
@@ -77,11 +81,13 @@ def prepare(args, roles):
     for role in roles:
         cfg = training_config(role)
         parent = controls.PARENTS[role]
-        initial = controls.initial_checkpoint(args.experiments_root, parent, benchmark)
+        if parent not in initial_weights:
+            initial_weights[parent] = controls.initial_checkpoint(args.experiments_root, parent, benchmark)
+        initial = initial_weights[parent]
         output = args.controls_root / controls.FOLDERS[role] / 'train'
         if output.resolve() != output:
             raise ValueError(f'Refusing redirected training directory: {output}')
-        label = controls.LABELS[role]
+        label = controls.ROSTERS[mode][role]
         print(f'{label}: {parent} epoch 6, {cfg["endpoint_finetune"]}, epochs=1, seed=0, output={output}')
         if output.exists():
             # A partially written directory must never be treated as a new run.
@@ -102,21 +108,28 @@ def prepare(args, roles):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['check', 'train', 'evaluate', 'all'])
-    parser.add_argument('--method', choices=tuple(controls.LABELS.values()),
+    parser.add_argument('--a0', action='store_true',
+                        help='Only A0+B1 and A0+B2, both initialized from A0 epoch 6 (default: B1 and A0+B3)')
+    parser.add_argument('--method', choices=tuple(controls.METHODS.values()),
                         help='Optional single method for train or check')
     parser.add_argument('--experiments_root', type=Path, default=ROOT / 'experiments')
-    parser.add_argument('--controls_root', type=Path, help='Parent of b1/train and a0_b3/train')
+    parser.add_argument('--controls_root', type=Path, help='Parent of the selected training directories')
     parser.add_argument('--output_root', type=Path, help='Evaluation directory, separate from training')
     parser.add_argument('--device', type=int, default=0)
     args = parser.parse_args()
+    mode = controls.A0_MODE if args.a0 else controls.MODE
+    labels = controls.ROSTERS[mode]
     if args.device < 0 or (args.method and args.action not in ('train', 'check')):
         parser.error('Device must be nonnegative. --method is only for train or check.')
+    if args.method and args.method not in labels.values():
+        parser.error('Use --a0 for A0+B1 and A0+B2 only. Omit it for B1 and A0+B3.')
     args.experiments_root = args.experiments_root.expanduser().resolve()
-    args.controls_root = (args.controls_root or
-                          args.experiments_root / 'input_ablation/gaussian_controls_v1').expanduser()
-    result = (args.output_root or args.experiments_root / 'punet_gaussian_controls_v1').expanduser()
+    args.controls_root = (args.controls_root or args.experiments_root / TRAIN_ROOTS[mode]).expanduser()
+    result = (args.output_root or args.experiments_root / (mode + '_v1')).expanduser()
+    other = controls.MODE if args.a0 else controls.A0_MODE
     protected = ((ROOT / 'data').resolve(), args.experiments_root / 'punet_gaussian_ablation_v1',
-                 args.experiments_root / 'input_ablation/stage2')
+                 args.experiments_root / 'input_ablation/stage2',
+                 args.experiments_root / TRAIN_ROOTS[other], args.experiments_root / (other + '_v1'))
     for path in (result, args.controls_root):
         if path.is_symlink() or any(p in (path.resolve(), *path.resolve().parents) for p in protected):
             parser.error(f'Keep outputs outside the data and historical experiments: {path}')
@@ -127,22 +140,23 @@ def main():
     archive = result.with_name(result.name + '.zip')
     if args.action in ('all', 'evaluate') and archive.is_file() and not archive.is_symlink():
         print('Checking existing archive, skipping training and inference.', flush=True)
-        evaluation.verify_archive(archive, controls.MODE, args.controls_root)
+        evaluation.verify_archive(archive, mode, args.controls_root)
         return
     if args.action != 'evaluate':
-        if args.action == 'check':
+        if args.action == 'check' and not args.a0:
             history(args.experiments_root)
-        roles = [role for role, label in controls.LABELS.items() if args.method in (None, label)]
+        roles = [role for role, label in labels.items() if args.method in (None, label)]
         teacher, pending = prepare(args, roles)
         if args.action == 'check':
             print('INPUT_CHECK=PASS (no model loaded, no training or evaluation)')
             return
         for role, command in pending:
-            print(f'[train] {controls.LABELS[role]}', flush=True)
+            print(f'[train] {labels[role]}', flush=True)
             subprocess.run(command, cwd=ROOT, check=True)
             controls.inspect_run(args.controls_root, role, teacher, benchmark)
     if args.action in ('all', 'evaluate'):
         subprocess.run([sys.executable, '-u', 'tools/benchmark_gaussian_ablation.py',
+                        *(['--a0'] if args.a0 else []),
                         '--experiments_root', str(args.experiments_root), '--controls_root', str(args.controls_root),
                         '--punet_root', str(PUNET), '--punet_noisy_root', str(NOISY),
                         '--output_root', str(result), '--device', str(args.device), '--auto_resume'],

@@ -207,9 +207,10 @@ def validate_student(saved, variant):
     # when initial validation won. Keep the best-only rule for all prior runs.
     best = variant['epoch']
     if variant.get('checkpoint_validation') == 'controls_epoch1':
+        from utils.gaussian_controls import METHODS
         best = variant['best_epoch']
         selection = saved.get('selection') or {}
-        if (variant['id'] not in ('student_local_only', 'student_baseline_joint')
+        if (variant['id'] not in METHODS
                 or variant['epoch'] != 1 or best not in (0, 1)
                 or selection.get('best_epoch') != best
                 or selection.get('best_value') != variant['best_validation_score']

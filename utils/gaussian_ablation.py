@@ -1,6 +1,6 @@
 """PUNet Gaussian quality-only grid, validation and ablation tables (no CUDA imports)."""
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 from statistics import mean
 from tempfile import TemporaryDirectory
@@ -29,8 +29,8 @@ METRICS = ('cd_x1e4', 'p2m_x1e4', 'score')
 def labels(mode):
     if mode == MODE:
         return LABELS
-    if mode == controls.MODE:
-        return controls.LABELS
+    if mode in controls.ROSTERS:
+        return controls.ROSTERS[mode]
     raise ValueError(f'Unknown Gaussian ablation mode: {mode}')
 
 
@@ -120,7 +120,7 @@ def validate_plan(plan):
         kind = 'teacher' if role.startswith('teacher_') else 'student'
         if variant['kind'] != kind or variant['steps'] != (10 if role == 'teacher_10' else 4):
             raise ValueError(f'Incorrect model type or step count: {role}')
-        if mode == controls.MODE:
+        if mode in controls.ROSTERS:
             controls.check_variant(variant)
         elif variant['checkpoint_sha256'] != HASHES[role] or variant['expected_epoch'] != EXPECTED_EPOCHS[role]:
             raise ValueError(f'Incorrect checkpoint identity or step count: {role}')
@@ -150,7 +150,7 @@ def validate_plan(plan):
     jobs = expected_counts(mode)['jobs']
     if len(seen) != jobs:
         raise ValueError(f'Expected all {jobs} model/scene jobs')
-    if mode == controls.MODE:
+    if mode in controls.ROSTERS:
         controls.check_inputs([reference[case] for case in GRID])
 
 
@@ -164,6 +164,18 @@ def validate_result(root, job, settings):
             or set(manifest['input_sha256']) != set(job['expected_names'])):
         raise ValueError(f'Wrong checkpoint, observations or cloud set: {role}/{job["condition"]}')
     return result
+
+
+def job_identity(job, mode):
+    """Common columns of the per-scene and per-cloud CSV files."""
+    variant = job['variant']
+    role = variant['id']
+    identity = dict(dataset=FAMILY, condition=job['condition'], points=job['points'], noise=job['noise'],
+                    method=labels(mode)[role], variant=role, steps=variant['steps'],
+                    checkpoint_epoch=variant['expected_epoch'], **PROTOCOL)
+    if mode in controls.ROSTERS:
+        identity.update(best_epoch=variant['best_epoch'], checkpoint_file=PureWindowsPath(variant['checkpoint']).name)
+    return identity
 
 
 def build_report(root, plan):
@@ -184,11 +196,7 @@ def build_report(root, plan):
         environment = manifest['environment']
         variant = job['variant']
         role = variant['id']
-        identity = dict(dataset=FAMILY, condition=label, points=job['points'], noise=job['noise'],
-                        method=methods[role], variant=role, steps=variant['steps'],
-                        checkpoint_epoch=manifest['checkpoint_epoch'], **PROTOCOL)
-        if mode == controls.MODE:
-            identity.update(best_epoch=variant['best_epoch'], checkpoint_file=Path(variant['checkpoint']).name)
+        identity = job_identity(job, mode)
         rows.append(dict(identity, checkpoint_sha256=variant['checkpoint_sha256'],
                          sigma0=job['noise'], clouds=stats['clouds'],
                          **{field: stats[field] for field in METRICS}))
